@@ -5,9 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { syncModels, syncPaths, modelRequest } from '../sync.mjs';
+import { syncModels, syncPaths, modelRequest, startModelSync } from '../sync.mjs';
 import { TraeAPI, readSession } from '../trae-api.mjs';
 import { encodeCredential, decodeCredential } from '../trae-local-token.mjs';
+import { LOCAL_TOKEN } from '../bridge.mjs';
 
 const copy = value => JSON.parse(JSON.stringify(value));
 const fixtureAK = 'fixture-native-encoded-key';
@@ -468,4 +469,171 @@ test('a recorded tenant change is rejected even when the journal has only pendin
   await assert.rejects(f.sync(), /trae_journal_scope_changed/);
   assert.deepEqual(f.state(), state);
   assert.equal(f.api.writes.length, writes);
+});
+
+
+// --- Dual-channel credential verification in the sync pipeline ---------------
+
+// A synthetic verified/evergreen profile. Tests never read a real client.
+const testProfile = (overrides = {}) => ({ id: 'fixture-profile', key: Buffer.alloc(32, 0x61),
+  aad: Buffer.from('fixture-aad'), verified: false, trust: 'evergreen', version: '3.4.26', platform: 'win32',
+  digests: { harness: 'a'.repeat(64), legacy: 'b'.repeat(64) }, ...overrides });
+
+function credentialSetup(t, { entries = [], ...options } = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'trae-sync-credential-'));
+  const paths = syncPaths(root);
+  fs.mkdirSync(path.dirname(paths.control), { recursive: true });
+  fs.writeFileSync(paths.control, JSON.stringify({ version: 2, gatewayKey: 'fixture', models }));
+  const api = new MemoryAPI();
+  api.entries = entries.map(copy);
+  const profile = options.profile || testProfile();
+  const sync = () => syncModels({ paths, apiFactory: () => api, profileFactory: () => profile, ...options.sync });
+  t.after(() => {
+    assert.ok(path.resolve(root).startsWith(path.resolve(os.tmpdir()) + path.sep));
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  return { root, paths, api, profile, sync };
+}
+
+test('an evergreen profile is proven by an existing ak before any cloud write', async t => {
+  const profile = testProfile();
+  // A user-provided upstream key still proves the account's encoding because
+  // the envelope decrypts; its plaintext need not be the local token.
+  const existing = { id: '9', model: 'fixture/existing', provider: 'custom_openai_compatible', name: 'Existing',
+    ak: encodeCredential('user-provided-upstream-key', profile), baseURL: 'http://127.0.0.1:3498/v1/chat/completions', status: true,
+    config: { auth_type: 0 }, detail: { multimodal: false, model_hyper_params: { thinking_enable: 0 }, max_turn: 500 } };
+  const f = credentialSetup(t, { entries: [existing], profile });
+  const result = await f.sync();
+  assert.equal(result.state, 'synced');
+  assert.equal(result.trust, 'cryptographically_verified');
+  assert.equal(f.api.entries.length, 3);
+  const status = JSON.parse(fs.readFileSync(f.paths.status, 'utf8'));
+  assert.equal(status.trust, 'cryptographically_verified');
+  const cache = JSON.parse(fs.readFileSync(f.paths.verifiedBuilds, 'utf8'));
+  assert.equal(cache.builds['win32:3.4.26'].harness, profile.digests.harness);
+});
+
+test('a cached profile is trusted across syncs without another ak check', async t => {
+  const f = credentialSetup(t, { profile: testProfile({ verified: true, trust: 'cached' }) });
+  const result = await f.sync();
+  assert.equal(result.state, 'synced');
+  assert.equal(result.trust, 'cached');
+  assert.equal(f.api.writes.length, 2);
+  assert.equal(JSON.parse(fs.readFileSync(f.paths.status, 'utf8')).trust, 'cached');
+});
+
+test('an existing ak that fails decryption stops the sync before any cloud write', async t => {
+  const profile = testProfile();
+  const other = { key: Buffer.alloc(32, 0x7a), aad: Buffer.from('other') };
+  const existing = { id: '9', model: 'fixture/existing', provider: 'custom_openai_compatible', name: 'Existing',
+    ak: encodeCredential(LOCAL_TOKEN, other), baseURL: 'http://127.0.0.1:3498/v1/chat/completions', status: true,
+    config: { auth_type: 0 }, detail: { multimodal: false, model_hyper_params: { thinking_enable: 0 }, max_turn: 500 } };
+  const f = credentialSetup(t, { entries: [existing], profile });
+  await assert.rejects(f.sync(), /trae_credential_key_unverified/);
+  assert.equal(f.api.writes.length, 0);
+  assert.equal(fs.existsSync(f.paths.verifiedBuilds), false);
+});
+
+test('a cold-start empty catalog is provisional and promoted after the first readback', async t => {
+  const profile = testProfile();
+  const f = credentialSetup(t, { profile });
+  assert.equal(f.api.entries.length, 0);
+  const result = await f.sync();
+  assert.equal(result.state, 'synced');
+  assert.equal(result.trust, 'cryptographically_verified');
+  assert.equal(f.api.writes.length, 2);
+  const cache = JSON.parse(fs.readFileSync(f.paths.verifiedBuilds, 'utf8'));
+  assert.equal(cache.builds['win32:3.4.26'].legacy, profile.digests.legacy);
+  assert.equal(profile.verified, true);
+});
+
+test('a cold-start empty catalog is refused when allowUnverifiedEmptyCatalog is false', async t => {
+  const f = credentialSetup(t, { sync: { allowUnverifiedEmptyCatalog: false } });
+  await assert.rejects(f.sync(), /trae_credential_empty_catalog_unverified/);
+  assert.equal(f.api.writes.length, 0);
+  assert.equal(fs.existsSync(f.paths.verifiedBuilds), false);
+});
+
+test('a verified profile writes models without needing an existing ak', async t => {
+  const f = credentialSetup(t, { profile: testProfile({ verified: true, trust: 'verified' }) });
+  const result = await f.sync();
+  assert.equal(result.state, 'synced');
+  assert.equal(result.trust, 'verified');
+  assert.equal(f.api.writes.length, 2);
+});
+
+test('the profile is resolved once per sync and reused for the empty SK envelope', async t => {
+  const profile = testProfile({ verified: true, trust: 'verified' });
+  const f = credentialSetup(t, { profile });
+  let reads = 0, received = null;
+  const result = await syncModels({ paths: f.paths,
+    apiFactory: ({ encodeEmptySecret }) => { received = encodeEmptySecret; return f.api; },
+    profileFactory: () => { reads++; return profile; } });
+  assert.equal(result.state, 'synced');
+  assert.equal(reads, 1);
+  assert.equal(result.trust, 'verified');
+  // The injected encoder uses the very same profile, so the empty SK decrypts.
+  assert.equal(decodeCredential(received(), profile), '');
+  assert.equal(received.length, 0);
+});
+
+test('custom credentialFactory keeps the legacy path without profile verification', async t => {
+  const f = credentialSetup(t, { sync: { credentialFactory: () => fixtureAK } });
+  const result = await f.sync();
+  assert.equal(result.state, 'synced');
+  assert.equal(result.trust, undefined);
+  assert.equal(f.api.writes.length, 2);
+});
+
+test('the real TraeAPI parser carries an evergreen cold start through to a cached build', async t => {
+  const f = credentialSetup(t);
+  fs.writeFileSync(f.paths.control, JSON.stringify({ version: 2, gatewayKey: 'fixture', models: [models[0]] }));
+  const profile = f.profile;
+  const entries = [], writes = [];
+  const catalog = () => ({ function_configs: [{ config_info_list: entries.length ? [{
+    display_config: { display_name: entries[0].name, multimodal: entries[0].detail.multimodal },
+    model_detail_list: entries.map(e => ({ model_name: e.model, provider: e.provider,
+      max_tokens: e.detail.model_hyper_params.max_tokens, prompt_max_tokens: e.detail.model_hyper_params.prompt_max_tokens,
+      max_turn: e.detail.max_turn, custom_config: { custom_model_id: Number(e.id), ak: e.ak, base_url: e.baseURL,
+        status: true, thinking_enable: e.detail.model_hyper_params.thinking_enable,
+        reasoning_param: e.detail.model_hyper_params.reasoning_param } })) }] : [] }] });
+  const request = async (url, options) => {
+    const body = JSON.parse(options.body), method = url.split('/').at(-1);
+    if (method === 'batch_get_detail_param') return Response.json(catalog());
+    writes.push({ method, body });
+    if (method === 'add_custom_model') entries.push({ id: String(entries.length + 1), model: body.model_name,
+      provider: body.provider, name: body.display_name, ak: body.ak, baseURL: body.base_url, detail: body.config_detail });
+    return Response.json({ code: 0 });
+  };
+  const session = { account: 'fixture-account', headers: {}, origin: 'https://trae-api-cn.mchost.guru', tenant: '' };
+  const result = await syncModels({ paths: f.paths, profileFactory: () => profile,
+    apiFactory: ({ encodeEmptySecret }) => new TraeAPI(session, { request, encodeEmptySecret }) });
+  assert.equal(result.state, 'synced');
+  assert.equal(result.trust, 'cryptographically_verified');
+  assert.equal(writes.length, 1);
+  assert.equal(decodeCredential(entries[0].ak, profile), LOCAL_TOKEN);
+  assert.equal(decodeCredential(writes[0].body.sk, profile), '');
+  const cache = JSON.parse(fs.readFileSync(f.paths.verifiedBuilds, 'utf8'));
+  assert.equal(cache.builds['win32:3.4.26'].version, '3.4.26');
+  const raw = fs.readFileSync(f.paths.verifiedBuilds, 'utf8');
+  for (const secret of [profile.key.toString('hex'), profile.aad.toString('utf8'), LOCAL_TOKEN]) {
+    assert.equal(raw.includes(secret), false);
+  }
+});
+
+test('the model sync logs an update hint when a stale build cannot verify', async t => {
+  const f = credentialSetup(t);
+  fs.writeFileSync(f.paths.updateStatus, JSON.stringify({ current: '0.4.1', latest: '0.5.0', available: true,
+    source: 'npm', url: 'https://www.npmjs.com/package/magpie-agent-trae', checkedAt: new Date().toISOString() }));
+  const errors = [];
+  const original = console.error;
+  console.error = (...args) => errors.push(args.join(' '));
+  t.after(() => { console.error = original; });
+  const sync = startModelSync({ paths: f.paths, apiFactory: () => f.api,
+    profileFactory: () => { throw new Error('trae_credential_key_unverified'); }, interval: 10 });
+  await sync.ready;
+  await sync.stop();
+  assert.ok(errors.some(line => /newer magpie-agent-trae v0\.5\.0/.test(line)), errors.join('\n'));
+  assert.ok(errors.some(line => /magpie-trae update/.test(line)));
+  assert.equal(JSON.parse(fs.readFileSync(f.paths.status, 'utf8')).code, 'trae_credential_key_unverified');
 });

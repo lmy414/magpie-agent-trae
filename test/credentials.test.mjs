@@ -3,11 +3,19 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { encodeCredential, decodeCredential, localCredential, readNativeCredentialProfile } from '../trae-local-token.mjs';
+import { createHash } from 'node:crypto';
+import { encodeCredential, decodeCredential, localCredential, readNativeCredentialProfile,
+  recordVerifiedBuild, verifyCredentialProfileAgainstCatalog } from '../trae-local-token.mjs';
 import { LOCAL_TOKEN } from '../bridge.mjs';
 
 // Synthetic profile; no vendor codec material or account credentials in tests.
 const profile = { id: 'synthetic-v1', key: Buffer.alloc(32, 0x61), aad: Buffer.from('fixture-auth-data') };
+
+function tmp(t, prefix = 'trae-credential-test-') {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  return root;
+}
 
 test('credential envelope uses a 12-byte nonce and authenticated payload, with fresh nonces', () => {
   const a = encodeCredential(LOCAL_TOKEN, profile), b = encodeCredential(LOCAL_TOKEN, profile);
@@ -39,10 +47,8 @@ test('the unused empty SK still has an authenticated 28-byte native envelope', (
   assert.throws(() => decodeCredential(tampered.toString('base64'), profile), /trae_credential_invalid/);
 });
 
-test('credential cache stays stable across syncs and regenerates for a verified profile change', t => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'trae-credential-test-'));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const file = path.join(root, 'credential.json');
+test('credential cache stays stable across syncs and regenerates for a profile change', t => {
+  const file = path.join(tmp(t), 'credential.json');
   const a = localCredential(file, { profile });
   assert.equal(localCredential(file, { profile }), a);
   const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -56,27 +62,208 @@ test('credential cache stays stable across syncs and regenerates for a verified 
   assert.equal(fs.readFileSync(file, 'utf8'), '{bad');
 });
 
-test('unsupported client version is refused before reading native codec material', t => {
-  const local = fs.mkdtempSync(path.join(os.tmpdir(), 'trae-unknown-version-'));
-  t.after(() => fs.rmSync(local, { recursive: true, force: true }));
-  const file = path.join(local, 'Programs/Trae CN/resources/app/product.json');
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, '{"appVersion":"unverified-version"}');
-  assert.throws(() => readNativeCredentialProfile({ local }), /trae_credential_version_unsupported/);
-});
-
-test('a supported version still refuses DLLs from an unverified build', t => {
-  const local = fs.mkdtempSync(path.join(os.tmpdir(), 'trae-unverified-build-'));
-  t.after(() => fs.rmSync(local, { recursive: true, force: true }));
-  const app = path.join(local, 'Programs/Trae CN/resources/app');
+// A native-library fixture lays out the exact marker and hex run the scanner
+// expects, but none of these bytes are a real client build.
+const HEX = '0123456789abcdef';
+const keyHex = seed => seed.repeat(64).slice(0, 64).replace(/[^0-9a-f]/g, '0');
+const MATERIAL = {
+  key: keyHex('a'),
+  salt: 'fedcba9876543210abcd',
+  aad: '0123456789',
+};
+function windowsLibraries(root) {
+  const app = path.join(root, 'Programs/Trae CN/resources/app');
   const modules = path.join(app, 'modules/ai-agent');
   fs.mkdirSync(modules, { recursive: true });
-  const material = 'a'.repeat(64) + 'b'.repeat(20);
+  const material = `${MATERIAL.key}${MATERIAL.salt}`;
   fs.writeFileSync(path.join(modules, 'harness.dll'), material + 'key too shortrandom too short');
-  fs.writeFileSync(path.join(modules, 'ai_agent.dll'), 'a'.repeat(64) + '0123456789' + 'b'.repeat(20) +
-    'apps\\icube_server_rs\\crates\\llm-client\\src\\crypto\\crypto.rs');
-  for (const version of ['3.4.18', '3.4.20', '3.4.24']) {
-    fs.writeFileSync(path.join(app, 'product.json'), JSON.stringify({ appVersion: version }));
-    assert.throws(() => readNativeCredentialProfile({ local }), /trae_credential_build_unsupported/);
+  fs.writeFileSync(path.join(modules, 'ai_agent.dll'),
+    `${MATERIAL.key}${MATERIAL.aad}${MATERIAL.salt}apps\\icube_server_rs\\crates\\llm-client\\src\\crypto\\crypto.rs`);
+  const harness = createHash('sha256').update(fs.readFileSync(path.join(modules, 'harness.dll'))).digest('hex');
+  const legacy = createHash('sha256').update(fs.readFileSync(path.join(modules, 'ai_agent.dll'))).digest('hex');
+  return { app, modules, harness, legacy };
+}
+function writeProduct(app, product) {
+  fs.writeFileSync(path.join(app, 'product.json'), JSON.stringify(product));
+}
+const derivedKey = () => {
+  const key = Buffer.from(MATERIAL.key, 'hex'), salt = Buffer.from(MATERIAL.salt, 'hex');
+  for (let i = 0; i < 8; i++) key[i] ^= salt[i];
+  return { key, aad: Buffer.from(MATERIAL.aad) };
+};
+
+test('every released build is still pinned by its dual-library hash', () => {
+  const source = fs.readFileSync(new URL('../trae-local-token.mjs', import.meta.url), 'utf8');
+  const block = source.slice(source.indexOf('const VERIFIED_BUILDS'), source.indexOf('let cachedProfile'));
+  for (const version of ['3.4.18', '3.4.20', '3.4.24', '3.4.25', '3.4.28', '3.4.20-darwin']) {
+    assert.match(block, new RegExp(`'${version.replaceAll('.', '\\.')}':\\s*\\{\\s*harness: '[a-f0-9]{64}',\\s*legacy: '[a-f0-9]{64}'`));
   }
+});
+
+test('a verified build still rejects tampered libraries', t => {
+  const local = tmp(t, 'trae-unverified-build-');
+  const { app, modules } = windowsLibraries(local);
+  for (const version of ['3.4.18', '3.4.20', '3.4.24', '3.4.25', '3.4.28']) {
+    writeProduct(app, { appVersion: version, applicationName: 'trae-cn' });
+    assert.throws(() => readNativeCredentialProfile({ local }), /trae_credential_build_unsupported/, version);
+  }
+  // Changing even one byte of either library also fails the verified channel.
+  fs.appendFileSync(path.join(modules, 'ai_agent.dll'), 'x');
+  writeProduct(app, { appVersion: '3.4.28', applicationName: 'trae-cn' });
+  assert.throws(() => readNativeCredentialProfile({ local }), /trae_credential_build_unsupported/);
+});
+
+test('evergreen 3.4.x reads both libraries and derives the same key the client uses', t => {
+  const local = tmp(t, 'trae-evergreen-');
+  const { app } = windowsLibraries(local);
+  writeProduct(app, { appVersion: '3.4.26', applicationName: 'trae-cn' });
+  const profile = readNativeCredentialProfile({ local });
+  assert.equal(profile.verified, false); assert.equal(profile.trust, 'evergreen');
+  assert.equal(profile.version, '3.4.26'); assert.equal(profile.platform, 'win32');
+  assert.match(profile.id, /^trae-cn-3\.4\.26:[a-f0-9]{64}$/);
+  assert.match(profile.digests.harness, /^[a-f0-9]{64}$/);
+  const expected = derivedKey();
+  assert.deepEqual(profile.key, expected.key); assert.deepEqual(profile.aad, expected.aad);
+  assert.equal(decodeCredential(encodeCredential(LOCAL_TOKEN, profile), profile), LOCAL_TOKEN);
+  assert.equal(decodeCredential(encodeCredential('', profile), profile), '');
+});
+
+test('strict mode and non-trae-cn products refuse before reading codec material', t => {
+  const local = tmp(t, 'trae-unknown-version-');
+  const { app } = windowsLibraries(local);
+  for (const [product, strict] of [
+    [{ appVersion: '3.4.26', applicationName: 'trae-cn' }, true],
+    [{ appVersion: '4.0.0', applicationName: 'trae-cn' }, false],
+    [{ appVersion: '3.4.26', applicationName: 'code-oss' }, false],
+    [{ appVersion: '3.4.26' }, true],
+  ]) {
+    writeProduct(app, product);
+    assert.throws(() => readNativeCredentialProfile({ local, strict }), /trae_credential_version_unsupported/);
+  }
+  const file = path.join(app, 'product.json');
+  for (const product of [{ appVersion: '' }, { appVersion: 3.426 }, {}]) {
+    fs.writeFileSync(file, JSON.stringify(product));
+    assert.throws(() => readNativeCredentialProfile({ local }), /trae_credential_version_unsupported/);
+  }
+});
+
+test('an evergreen profile is proven by an existing ak, then cached without key material', t => {
+  const root = tmp(t, 'trae-evergreen-verify-');
+  const { app } = windowsLibraries(root);
+  const cacheFile = path.join(root, '.config/magpie-trae/verified-builds.json');
+  writeProduct(app, { appVersion: '3.4.26', applicationName: 'trae-cn' });
+  const profile = readNativeCredentialProfile({ local: root, cacheFile });
+  assert.equal(profile.verified, false);
+  const ak = encodeCredential(LOCAL_TOKEN, profile);
+  const entries = [{ id: '1', ak: 'not-a-valid-envelope' }, { id: '2', ak: encodeCredential('someone-else', profile) }, { id: '3', ak }, { id: '4', ak: '' }];
+  const result = verifyCredentialProfileAgainstCatalog(profile, entries, { cacheFile });
+  assert.deepEqual(result, { ok: true, trust: 'cryptographically_verified', matched: 2 });
+  assert.equal(profile.verified, true); assert.equal(profile.trust, 'cryptographically_verified');
+
+  const cached = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+  assert.equal(cached.version, 1);
+  assert.deepEqual(Object.keys(cached.builds), ['win32:3.4.26']);
+  assert.deepEqual(Object.keys(cached.builds['win32:3.4.26']).sort(), ['harness', 'legacy', 'platform', 'verifiedAt', 'version']);
+  assert.equal(cached.builds['win32:3.4.26'].harness, profile.digests.harness);
+  assert.equal(cached.builds['win32:3.4.26'].legacy, profile.digests.legacy);
+  const raw = fs.readFileSync(cacheFile, 'utf8').toLowerCase();
+  const forbidden = [MATERIAL.key.toLowerCase(), MATERIAL.salt.toLowerCase(), MATERIAL.aad, LOCAL_TOKEN.toLowerCase(),
+    profile.key.toString('hex'), profile.key.toString('base64').toLowerCase(), profile.aad.toString('utf8').toLowerCase()];
+  for (const value of forbidden) assert.equal(raw.includes(value), false, `cache leaked ${value.slice(0, 8)}`);
+  if (process.platform !== 'win32') assert.equal(fs.statSync(cacheFile).mode & 0o777, 0o600);
+});
+
+test('the cache only covers the exact build it proved and is revalidated on read', async t => {
+  const root = tmp(t, 'trae-evergreen-cache-');
+  const { app, modules } = windowsLibraries(root);
+  const cacheFile = path.join(root, 'verified-builds.json');
+  writeProduct(app, { appVersion: '3.4.26', applicationName: 'trae-cn' });
+  const first = readNativeCredentialProfile({ local: root, cacheFile });
+  recordVerifiedBuild(cacheFile, first);
+  // A fresh module instance is the next process: the cache alone promotes it.
+  const fresh = (await import(`../trae-local-token.mjs?cache=${Date.now()}`)).readNativeCredentialProfile;
+  const cached = fresh({ local: root, cacheFile });
+  assert.equal(cached.trust, 'cached'); assert.equal(cached.verified, true);
+  assert.equal(cached.key.toString('hex'), first.key.toString('hex'));
+
+  // A tampered library keeps its version string but no longer matches the cache.
+  fs.appendFileSync(path.join(modules, 'ai_agent.dll'), 'tamper');
+  const changed = fresh({ local: root, cacheFile });
+  assert.equal(changed.trust, 'evergreen'); assert.equal(changed.verified, false);
+  assert.notEqual(changed.digests.legacy, first.digests.legacy);
+
+  // A cached entry recorded against another build does not transfer.
+  fs.writeFileSync(cacheFile, JSON.stringify({ version: 1, builds: { 'win32:3.4.27': {
+    version: '3.4.27', platform: 'win32', harness: first.digests.harness, legacy: first.digests.legacy, verifiedAt: 'x' } } }));
+  assert.equal(fresh({ local: root, cacheFile }).trust, 'evergreen');
+  fs.writeFileSync(cacheFile, '{bad');
+  assert.equal(fresh({ local: root, cacheFile }).trust, 'evergreen');
+});
+
+test('an existing ak that fails decryption is a circuit breaker with no cache write', t => {
+  const root = tmp(t, 'trae-evergreen-breaker-');
+  const { app } = windowsLibraries(root);
+  const cacheFile = path.join(root, 'verified-builds.json');
+  writeProduct(app, { appVersion: '3.4.26', applicationName: 'trae-cn' });
+  const profile = readNativeCredentialProfile({ local: root, cacheFile });
+  const other = { key: Buffer.alloc(32, 0x7a), aad: Buffer.from('different') };
+  assert.throws(() => verifyCredentialProfileAgainstCatalog(profile, [{ ak: encodeCredential(LOCAL_TOKEN, other) }], { cacheFile }),
+    /trae_credential_key_unverified/);
+  assert.equal(profile.verified, false); assert.equal(profile.trust, 'evergreen');
+  assert.equal(fs.existsSync(cacheFile), false);
+  for (const entries of [[{ ak: 'invalid-value' }], [{ ak: LOCAL_TOKEN }], [{ ak: Buffer.alloc(28).toString('base64') }]]) {
+    assert.throws(() => verifyCredentialProfileAgainstCatalog(profile, entries, { cacheFile }), /trae_credential_key_unverified/);
+  }
+});
+
+test('an empty account catalog is provisional only when allowed', t => {
+  const root = tmp(t, 'trae-empty-catalog-');
+  const { app } = windowsLibraries(root);
+  const cacheFile = path.join(root, 'verified-builds.json');
+  writeProduct(app, { appVersion: '3.4.26', applicationName: 'trae-cn' });
+  const profile = readNativeCredentialProfile({ local: root, cacheFile });
+  assert.deepEqual(verifyCredentialProfileAgainstCatalog(profile, [], { allowEmpty: true, cacheFile }),
+    { ok: true, trust: 'empty_catalog_provisional', provisional: true });
+  assert.equal(profile.verified, false); assert.equal(fs.existsSync(cacheFile), false);
+  for (const entries of [[], [{ ak: '' }, { ak: '   '.trim() }], undefined]) {
+    assert.throws(() => verifyCredentialProfileAgainstCatalog(profile, entries, { allowEmpty: false, cacheFile }),
+      /trae_credential_empty_catalog_unverified/);
+  }
+});
+
+test('a verified or cached profile skips catalog verification entirely', () => {
+  const verified = { id: 'synthetic-verified', key: Buffer.alloc(32, 0x61), aad: Buffer.from('fixture'),
+    verified: true, trust: 'verified' };
+  assert.deepEqual(verifyCredentialProfileAgainstCatalog(verified, []), { ok: true, trust: 'verified' });
+  assert.deepEqual(verifyCredentialProfileAgainstCatalog({ ...verified, trust: 'cached' }, []), { ok: true, trust: 'cached' });
+  assert.deepEqual(verifyCredentialProfileAgainstCatalog({ ...verified, trust: 'cryptographically_verified' }, []),
+    { ok: true, trust: 'cryptographically_verified' });
+});
+
+test('the macOS scanner needs identical 94-character runs in both dylibs', t => {
+  const home = tmp(t, 'trae-darwin-');
+  const app = path.join(home, 'Applications/Trae CN.app/Contents/Resources/app');
+  const modules = path.join(app, 'modules/ai-agent');
+  fs.mkdirSync(modules, { recursive: true });
+  const material = `${MATERIAL.key}${MATERIAL.aad}${MATERIAL.salt}`;
+  assert.equal(material.length, 94);
+  fs.writeFileSync(path.join(app, 'product.json'), JSON.stringify({ appVersion: '3.4.26', applicationName: 'trae-cn' }));
+  // The harness marker is followed by 8 bytes, then the 94-character run; the
+  // legacy library keeps the whole run immediately before its marker.
+  fs.writeFileSync(path.join(modules, 'libharness.dylib'), `random too short${'FIXTURE0'}${material}`);
+  fs.writeFileSync(path.join(modules, 'libai_agent.dylib'), `${material}ciphertext too short`);
+  const profile = readNativeCredentialProfile({ platform: 'darwin', home });
+  assert.equal(profile.platform, 'darwin'); assert.equal(profile.trust, 'evergreen');
+  assert.equal(profile.id.startsWith('trae-cn-3.4.26-darwin:'), true);
+  const expected = derivedKey();
+  assert.deepEqual(profile.key, expected.key); assert.deepEqual(profile.aad, expected.aad);
+  assert.equal(decodeCredential(encodeCredential(LOCAL_TOKEN, profile), profile), LOCAL_TOKEN);
+
+  // A one-character divergence is rejected before any key is derived.
+  const divergent = `${material.slice(0, 93)}${material.endsWith('d') ? 'e' : 'd'}ciphertext too short`;
+  fs.writeFileSync(path.join(modules, 'libai_agent.dylib'), divergent);
+  assert.throws(() => readNativeCredentialProfile({ platform: 'darwin', home }), /trae_credential_profile_unknown/);
+  // The strict guard still demands a whitelisted macOS build.
+  fs.writeFileSync(path.join(modules, 'libai_agent.dylib'), `${material}ciphertext too short`);
+  assert.throws(() => readNativeCredentialProfile({ platform: 'darwin', home, strict: true }), /trae_credential_version_unsupported/);
 });

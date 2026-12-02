@@ -4,11 +4,13 @@ import path from 'node:path';
 import http from 'node:http';
 import https from 'node:https';
 import { pipeline } from 'node:stream';
+import { readUpdateStatus } from './updater.mjs';
 
 export const DEFAULT_PORT = 3498;
 // This is a public marker for a loopback service, never an upstream key.
 export const LOCAL_TOKEN = 'sk-magpie-trae-local-00000000000000000000000000000000';
 const VERSION = JSON.parse(fs.readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version;
+const TRUST_CHANNELS = ['verified', 'cached', 'cryptographically_verified', 'empty_catalog_provisional'];
 
 function syncStatus(file) {
   try {
@@ -16,6 +18,7 @@ function syncStatus(file) {
     return { state: ['synced', 'disconnected', 'pending'].includes(s.state) ? s.state : 'unknown',
       ...(Number.isInteger(s.models) ? { models: s.models } : {}),
       ...(typeof s.code === 'string' && /^[a-z_0-9]+$/.test(s.code) ? { code: s.code } : {}),
+      ...(TRUST_CHANNELS.includes(s.trust) ? { trust: s.trust } : {}),
       ...(typeof s.updatedAt === 'string' ? { updatedAt: s.updatedAt } : {}),
       ...(/^[a-f0-9]{64}$/.test(s.revision || '') ? { revision: s.revision } : {}),
       warnings: Array.isArray(s.warnings) ? s.warnings.map(w => ({ model: String(w.model || ''), code: String(w.code || '') })) : [] };
@@ -88,10 +91,11 @@ export function createBridge({ file = connectionPath(), port = DEFAULT_PORT, max
     if (req.url === '/health' && req.method === 'GET') {
       let c, error;
       try { c = readConnection(file, server.address()?.port ?? port); } catch (e) { error = e.message; }
+      const update = readUpdateStatus(path.join(path.dirname(file), 'update-status.json'));
       json(res, 200, { name: 'magpie-trae', version: VERSION, connected: !!c,
         sync: nativeSync ? syncStatus(path.join(path.dirname(file), 'sync-status.json')) : { state: 'manual' },
         models: c?.models.map(m => ({ id: m.id, name: m.name })) ?? [], requests: count, lastRequest,
-        received, lastInbound, rejected, lastRejection, ...(error ? { error } : {}) });
+        received, lastInbound, rejected, lastRejection, ...(update ? { update } : {}), ...(error ? { error } : {}) });
       return;
     }
     if (req.headers.authorization !== `Bearer ${LOCAL_TOKEN}`) {

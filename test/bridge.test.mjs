@@ -224,3 +224,39 @@ test('a resident host retries when a short-lived CLI host holds the port', async
   }
   assert.equal(status?.name, 'magpie-trae');
 });
+
+test('health reports the sync trust channel and the notify-only update status', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'trae-bridge-trust-'));
+  const file = path.join(root, 'connection.json');
+  fs.writeFileSync(file, JSON.stringify({ version: 2, baseURL: 'http://127.0.0.1:3425/v1', gatewayKey: 'fixture-private',
+    models: [{ id: 'fixture/first', name: 'First' }] }));
+  fs.writeFileSync(path.join(root, 'sync-status.json'), JSON.stringify({ state: 'synced', models: 1,
+    trust: 'cached', revision: 'a'.repeat(64), updatedAt: '2026-01-01T00:00:00.000Z' }));
+  fs.writeFileSync(path.join(root, 'update-status.json'), JSON.stringify({ current: '0.4.1', latest: '0.5.0',
+    available: true, source: 'github', url: 'https://github.com/lmy414/magpie-agent-trae/releases/tag/v0.5.0',
+    checkedAt: '2026-01-01T00:00:00.000Z', etag: '"fixture-etag"', key: 'must-not-leak' }));
+  const bridge = createBridge({ file, port: 0, nativeSync: true });
+  const address = await bridge.listen();
+  t.after(() => { bridge.close(); fs.rmSync(root, { recursive: true, force: true }); });
+  const base = `http://127.0.0.1:${address.port}`;
+  const health = await (await fetch(`${base}/health`)).json();
+  assert.equal(health.sync.trust, 'cached');
+  assert.deepEqual(health.update, { current: '0.4.1', latest: '0.5.0', available: true, source: 'github',
+    url: 'https://github.com/lmy414/magpie-agent-trae/releases/tag/v0.5.0', checkedAt: '2026-01-01T00:00:00.000Z' });
+  const text = JSON.stringify(health);
+  for (const secret of ['fixture-private', 'must-not-leak', 'fixture-etag']) assert.equal(text.includes(secret), false, secret);
+
+  // Unknown trust values and malformed update files are dropped, not echoed.
+  fs.writeFileSync(path.join(root, 'sync-status.json'), JSON.stringify({ state: 'synced', trust: 'forged' }));
+  fs.writeFileSync(path.join(root, 'update-status.json'), '{"available":"yes"}');
+  const degraded = await (await fetch(`${base}/health`)).json();
+  assert.equal(degraded.sync.trust, undefined);
+  assert.equal(degraded.update, undefined);
+
+  // A manual-only bridge does not advertise a native trust channel.
+  const manual = createBridge({ file, port: 0, nativeSync: false });
+  const manualAddress = await manual.listen();
+  t.after(() => manual.close());
+  const manualHealth = await (await fetch(`http://127.0.0.1:${manualAddress.port}/health`)).json();
+  assert.deepEqual(manualHealth.sync, { state: 'manual' });
+});

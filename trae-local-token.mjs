@@ -11,6 +11,7 @@ const HARNESS_MARKER = Buffer.from('key too shortrandom too short');
 // 94-character hex run (64 hex key + 10-digit AAD + 20 hex salt).
 const DARWIN_HARNESS_MARKER = Buffer.from('random too short');
 const DARWIN_LEGACY_MARKER = Buffer.from('ciphertext too short');
+const EVERGREEN_VERSION = /^3\.4\.\d+$/;
 const VERIFIED_BUILDS = {
   '3.4.18': {
     harness: '11b4c76ac34c31a93a5bf4992444e4c406cfd293dcefd89a73d11801841dcb48',
@@ -27,6 +28,10 @@ const VERIFIED_BUILDS = {
   '3.4.25': {
     harness: 'a9e4a782ecea6491dc3c5bbf4e039dc8de41bc72d8633fa07b8c1cacec5a6860',
     legacy: '403facd565f94bcba2db505e6527dbfb243f02fc524fcf3cb1d1b232d00245a8',
+  },
+  '3.4.28': {
+    harness: '3710e49f792acf130f3ea2fa87a2b9c922c9bd722965fa771e0661a849f3fadd',
+    legacy: 'bda58986bba58af565e347633ec6b1af3e492d2c89bb817588ad7671fffbabad',
   },
   '3.4.20-darwin': {
     harness: '5fb006899278fc9541f1df966762372b413d5b799dab55cdb0dd89e535bfdb37',
@@ -84,21 +89,64 @@ function deriveDarwinMaterial(material) {
   return { key, aad: Buffer.from(text.slice(64, 74)) };
 }
 
+function verifiedBuildsFile(file) {
+  try {
+    const value = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return value?.version === 1 && value.builds && typeof value.builds === 'object' && !Array.isArray(value.builds) ? value : null;
+  } catch { return null; }
+}
+
+function buildCacheKey(platform, version) {
+  return `${platform}:${version}`;
+}
+
+function cachedBuildMatches(file, { platform, version, harness, legacy }) {
+  if (!file) return false;
+  const entry = verifiedBuildsFile(file)?.builds?.[buildCacheKey(platform, version)];
+  return !!entry && entry.version === version && entry.platform === platform &&
+    entry.harness === harness && entry.legacy === legacy;
+}
+
+function credentialRoundTrips(profile) {
+  try {
+    for (const value of [LOCAL_TOKEN, '']) {
+      if (decodeCredential(encodeCredential(value, profile), profile) !== value) return false;
+    }
+    return true;
+  } catch { return false; }
+}
+
 /**
  * readNativeCredentialProfile reads the material Trae's native encryption uses
- * and checks the client build against the verified list. Windows locates it by
- * the DLL path marker plus an 84/94-character prefix; macOS by the panic text
- * in the dylib plus the 94 characters after it. The result is cached by file
- * size and mtime, so a Trae upgrade drops it and it is read again.
+ * and resolves the build through one of two channels:
+ *
+ * - Verified: an explicit list of released builds, checked by the SHA-256 of
+ *   both native libraries.
+ * - Evergreen: any `3.4.x` build when the strict guard is off. The same
+ *   structural checks run over both libraries; the profile is only trusted
+ *   after an existing `ak` in the account catalog decrypts with it.
+ *
+ * Windows locates the material by the DLL path marker plus an 84/94-character
+ * prefix; macOS by the panic text in the dylib plus the 94 characters after
+ * it. The result is cached by file size and mtime, so a Trae upgrade drops it
+ * and it is read again. The optional cache file stores only build hashes,
+ * never key material.
  */
-export function readNativeCredentialProfile({ local = process.env.LOCALAPPDATA, platform, home, roaming, app: appOverride } = {}) {
+export function readNativeCredentialProfile({ local = process.env.LOCALAPPDATA, platform, home, roaming,
+  app: appOverride, strict = process.env.MAGPIE_TRAE_STRICT_BUILD_GUARD === '1', cacheFile } = {}) {
   const layout = resolveTraeLayout({ platform, home, roaming, local, app: appOverride });
-  const version = JSON.parse(fs.readFileSync(layout.product, 'utf8')).appVersion;
+  const product = JSON.parse(fs.readFileSync(layout.product, 'utf8'));
+  const version = product.appVersion;
   const key = layout.platform === 'darwin' ? `${version}-darwin` : version;
   const build = Object.hasOwn(VERIFIED_BUILDS, key) ? VERIFIED_BUILDS[key] : null;
-  if (!build) throw new Error('trae_credential_version_unsupported');
+  if (!build &&
+      (strict || typeof version !== 'string' || !EVERGREEN_VERSION.test(version) ||
+       (product.applicationName !== undefined && product.applicationName !== 'trae-cn'))) {
+    throw new Error('trae_credential_version_unsupported');
+  }
   const files = [layout.harness, layout.legacy];
-  const identity = key + '|' + files.map(file => { const s = fs.statSync(file); return `${file}:${s.size}:${s.mtimeMs}`; }).join('|');
+  const identity = [key, strict ? 'strict' : 'dual', cacheFile || '',
+    ...files.map(file => { const s = fs.statSync(file); return `${file}:${s.size}:${s.mtimeMs}`; })].join('|');
   if (cachedProfile?.identity === identity) return cachedProfile;
   const harness = layout.platform === 'darwin'
     ? inspect(files[0], DARWIN_HARNESS_MARKER, { skip: 8, length: 94 })
@@ -106,24 +154,102 @@ export function readNativeCredentialProfile({ local = process.env.LOCALAPPDATA, 
   const legacy = layout.platform === 'darwin'
     ? inspect(files[1], DARWIN_LEGACY_MARKER, { before: 94 })
     : inspect(files[1], SOURCE_MARKER, { before: 94 });
-  if (harness.digest !== build.harness || legacy.digest !== build.legacy) throw new Error('trae_credential_build_unsupported');
+  if (build && (harness.digest !== build.harness || legacy.digest !== build.legacy)) {
+    throw new Error('trae_credential_build_unsupported');
+  }
+  let keyBytes, aad;
   if (layout.platform === 'darwin') {
     // Both dylibs embed the same run on macOS; comparing them catches a
     // candidate read off by a byte.
     if (harness.prefix.subarray(0, 94).toString('ascii') !== legacy.prefix.toString('ascii')) throw new Error('trae_credential_profile_unknown');
-    const { key: materialKey, aad } = deriveDarwinMaterial(legacy.prefix);
-    cachedProfile = { identity, id: `trae-cn-${version}-darwin:${harness.digest}`, key: materialKey, aad };
-    console.log(`Trae credential: darwin profile ${version} verified (${harness.digest.slice(0, 12)})`);
-    return cachedProfile;
+    ({ key: keyBytes, aad } = deriveDarwinMaterial(legacy.prefix));
+  } else {
+    const a = legacy.prefix.toString('ascii'), h = harness.prefix.toString('ascii');
+    if (!/^[0-9a-f]{84}$/.test(h) || !/^[0-9a-f]{64}[0-9]{10}[0-9a-f]{20}$/.test(a) ||
+        a.slice(0, 64) !== h.slice(0, 64) || a.slice(74) !== h.slice(64)) throw new Error('trae_credential_profile_unknown');
+    keyBytes = Buffer.from(h.slice(0, 64), 'hex');
+    const salt = Buffer.from(h.slice(64), 'hex');
+    for (let i = 0; i < 8; i++) keyBytes[i] ^= salt[i];
+    salt.fill(0);
+    aad = Buffer.from(a.slice(64, 74));
   }
-  const a = legacy.prefix.toString('ascii'), h = harness.prefix.toString('ascii');
-  if (!/^[0-9a-f]{84}$/.test(h) || !/^[0-9a-f]{64}[0-9]{10}[0-9a-f]{20}$/.test(a) ||
-      a.slice(0, 64) !== h.slice(0, 64) || a.slice(74) !== h.slice(64)) throw new Error('trae_credential_profile_unknown');
-  const keyBytes = Buffer.from(h.slice(0, 64), 'hex'), salt = Buffer.from(h.slice(64), 'hex');
-  for (let i = 0; i < 8; i++) keyBytes[i] ^= salt[i];
-  salt.fill(0);
-  cachedProfile = { identity, id: `trae-cn-${version}:${harness.digest}`, key: keyBytes, aad: Buffer.from(a.slice(64, 74)) };
+  if (!credentialRoundTrips({ key: keyBytes, aad })) throw new Error('trae_credential_self_check_failed');
+
+  let verified = false, trust;
+  if (build) {
+    verified = true; trust = 'verified';
+  } else if (cachedBuildMatches(cacheFile, {
+    platform: layout.platform, version, harness: harness.digest, legacy: legacy.digest,
+  })) {
+    verified = true; trust = 'cached';
+  } else {
+    trust = 'evergreen';
+  }
+
+  if (trust === 'verified' && layout.platform === 'darwin') {
+    console.log(`Trae credential: darwin profile ${version} verified (${harness.digest.slice(0, 12)})`);
+  } else if (build) {
+    console.log(`Trae credential: ${layout.platform} profile ${version} verified (${harness.digest.slice(0, 12)})`);
+  } else {
+    console.log(`Trae credential: ${layout.platform} profile ${version} ${trust} (${harness.digest.slice(0, 12)})`);
+  }
+  cachedProfile = { identity, id: `trae-cn-${key}:${harness.digest}`, key: keyBytes, aad, verified, trust, version,
+    platform: layout.platform, digests: { harness: harness.digest, legacy: legacy.digest } };
   return cachedProfile;
+}
+
+/**
+ * recordVerifiedBuild remembers that a build's pairing with an account was
+ * proven by decrypting an existing `ak`. Only the public build fingerprints
+ * are written; the cache never contains a key, salt, AAD, or token.
+ */
+export function recordVerifiedBuild(cacheFile, profile) {
+  if (!cacheFile || !profile) return null;
+  const { version, platform, digests } = profile;
+  if (typeof version !== 'string' || typeof platform !== 'string' ||
+      !/^[a-f0-9]{64}$/.test(digests?.harness || '') || !/^[a-f0-9]{64}$/.test(digests?.legacy || '')) return null;
+  const current = verifiedBuildsFile(cacheFile);
+  const builds = current ? { ...current.builds } : {};
+  const entry = { version, platform, harness: digests.harness, legacy: digests.legacy, verifiedAt: new Date().toISOString() };
+  builds[buildCacheKey(platform, version)] = entry;
+  fs.mkdirSync(path.dirname(cacheFile), { recursive: true, mode: 0o700 });
+  const temporary = `${cacheFile}.${randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(temporary, JSON.stringify({ version: 1, builds }, null, 2), { mode: 0o600, flag: 'wx' });
+    fs.renameSync(temporary, cacheFile);
+  } finally { fs.rmSync(temporary, { force: true }); }
+  return entry;
+}
+
+/**
+ * verifyCredentialProfileAgainstCatalog proves an evergreen profile without
+ * writing anything: one existing `ak` must decrypt with the derived key. That
+ * is the account's own encoding check; the plaintext may be a user upstream
+ * key. A verified profile passes directly. An empty catalog is either
+ * provisional (allowed) or a hard failure; a non-empty catalog with no
+ * decryptable `ak` is always a hard failure so no model is written under a
+ * wrong key.
+ */
+export function verifyCredentialProfileAgainstCatalog(profile, entries,
+  { allowEmpty = process.env.MAGPIE_TRAE_REQUIRE_EXISTING_AK !== '1', cacheFile } = {}) {
+  if (profile?.verified) return { ok: true, trust: profile.trust };
+  const akEntries = (Array.isArray(entries) ? entries : []).filter(entry => typeof entry?.ak === 'string' && entry.ak.length > 0);
+  if (akEntries.length) {
+    let matched = 0;
+    for (const entry of akEntries) {
+      // A successful authenticated decryption proves the derived key is the
+      // one this account uses; the plaintext may be a user-provided upstream
+      // key rather than our local token.
+      try { decodeCredential(entry.ak, profile); matched++; } catch { /* Another key or malformed value. */ }
+    }
+    if (!matched) throw new Error('trae_credential_key_unverified');
+    profile.verified = true;
+    profile.trust = 'cryptographically_verified';
+    if (cacheFile) recordVerifiedBuild(cacheFile, profile);
+    return { ok: true, trust: 'cryptographically_verified', matched };
+  }
+  if (!allowEmpty) throw new Error('trae_credential_empty_catalog_unverified');
+  return { ok: true, trust: 'empty_catalog_provisional', provisional: true };
 }
 
 export function encodeCredential(value, profile, nonce = randomBytes(12)) {

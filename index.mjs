@@ -1,6 +1,8 @@
 import { startHost } from './bridge.mjs';
 import { installation } from './installation.mjs';
 import { startModelSync } from './sync.mjs';
+import { startUpdateChecker } from './updater.mjs';
+import { syncPaths } from './state-paths.mjs';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
@@ -9,11 +11,18 @@ const instance = Symbol.for('magpie.trae.local.bridge.v1');
 export default async function TraeLocalBridge(_input, options = {}) {
   if (!globalThis[instance]) {
     const port = options.port ?? 3498;
-    const client = options.skipNativeSync ? null : installation();
+    const paths = syncPaths();
+    const strictBuildGuard = options.strictBuildGuard ?? (process.env.MAGPIE_TRAE_STRICT_BUILD_GUARD === '1');
+    const allowUnverifiedEmptyCatalog = options.allowUnverifiedEmptyCatalog ?? (process.env.MAGPIE_TRAE_REQUIRE_EXISTING_AK !== '1');
+    const client = options.skipNativeSync ? null : installation({ strictBuildGuard });
     const nativeSync = client?.mode === 'native';
     const host = startHost({ port, nativeSync });
-    const sync = nativeSync ? startModelSync({ port, app: client.app }) : null;
-    globalThis[instance] = { host, sync };
+    const sync = nativeSync
+      ? startModelSync({ port, app: client.app, strictBuildGuard, allowUnverifiedEmptyCatalog, paths })
+      : null;
+    const updater = startUpdateChecker({ enabled: options.updateCheck !== false && !options.skipNativeSync &&
+      process.env.MAGPIE_TRAE_NO_UPDATE_CHECK !== '1', statusFile: paths.updateStatus });
+    globalThis[instance] = { host, sync, updater, client };
     await host.ready;
     if (nativeSync) process.once('exit', () => {
       const script = fileURLToPath(new URL('./restore.mjs', import.meta.url));

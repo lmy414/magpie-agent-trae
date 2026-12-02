@@ -3,7 +3,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 
-const WINDOWS_VERSIONS = ['3.4.18', '3.4.20', '3.4.24', '3.4.25'];
+const WINDOWS_VERSIONS = ['3.4.18', '3.4.20', '3.4.24', '3.4.25', '3.4.28'];
 const MAC_VERSIONS = ['3.4.20'];
 
 function regOutput(args) {
@@ -43,8 +43,12 @@ function* registryCandidates(query) {
   }
 }
 
+export function isEvergreenVersion(version) {
+  return typeof version === 'string' && /^3\.4\.\d+$/.test(version);
+}
+
 export function installation({ platform = process.platform, env = process.env, home = os.homedir(),
-  queryRegistry = regOutput } = {}) {
+  queryRegistry = regOutput, strictBuildGuard = env.MAGPIE_TRAE_STRICT_BUILD_GUARD === '1' } = {}) {
   const manual = { mode: 'manual', platform };
   const standard = platform === 'win32' && env.LOCALAPPDATA
     ? path.resolve(env.LOCALAPPDATA, 'Programs/Trae CN/resources/app') : undefined;
@@ -58,13 +62,20 @@ export function installation({ platform = process.platform, env = process.env, h
   function inspect(app) {
     if (!app || !path.isAbsolute(app)) return;
     try {
-      const { appVersion } = JSON.parse(fs.readFileSync(path.join(app, 'product.json'), 'utf8'));
+      const product = JSON.parse(fs.readFileSync(path.join(app, 'product.json'), 'utf8'));
+      const { appVersion, applicationName } = product || {};
       if (typeof appVersion !== 'string' || !appVersion) return;
-      const supported = platform === 'win32'
+      const resolved = path.resolve(app);
+      const foreignClient = applicationName !== undefined && applicationName !== 'trae-cn';
+      const isStandardMac = macCandidates.some(candidate => path.relative(candidate, app) === '');
+      const inWhitelist = !foreignClient && (platform === 'win32'
         ? WINDOWS_VERSIONS.includes(appVersion)
-        : platform === 'darwin' && MAC_VERSIONS.includes(appVersion) &&
-          macCandidates.some(candidate => path.relative(candidate, app) === '');
-      return { platform, mode: supported ? 'native' : 'manual', app: path.resolve(app), version: appVersion };
+        : platform === 'darwin' && isStandardMac && MAC_VERSIONS.includes(appVersion));
+      const evergreen = !foreignClient && !inWhitelist && !strictBuildGuard && isEvergreenVersion(appVersion) &&
+        (platform === 'win32' || (platform === 'darwin' && isStandardMac));
+      if (inWhitelist) return { platform, mode: 'native', trust: 'verified', app: resolved, version: appVersion };
+      if (evergreen) return { platform, mode: 'native', trust: 'evergreen', app: resolved, version: appVersion };
+      return { platform, mode: 'manual', app: resolved, version: appVersion };
     } catch { /* An installation may have been moved or removed. */ }
   }
   const override = env.TRAE_APP || (platform === 'darwin' && env.TRAE_CN_APP_ROOT);

@@ -1,143 +1,278 @@
+<div align="center">
+
+<img src="assets/trae.svg" alt="Trae" width="56" />
+
 # Magpie Agent for Trae CN
 
-[中文](README.md)
+Use Magpie models and routing groups right from the Trae CN model picker.
 
-Use Magpie models and routing groups from Trae CN’s model picker. Automatically synced entries end in `· Magpie`. This guide covers plugin version 0.4.1.
+[中文](README.md) | [English](README.en.md)
 
-## Compatibility
+[![CI](https://img.shields.io/github/actions/workflow/status/lmy414/magpie-agent-trae/ci.yml?branch=main&label=CI)](https://github.com/lmy414/magpie-agent-trae/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/lmy414/magpie-agent-trae)](https://github.com/lmy414/magpie-agent-trae/releases)
+[![Node](https://img.shields.io/badge/Node-%3E%3D20-339933)](package.json)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS-0078D4)](#compatibility-and-dual-channel-verification)
+[![License](https://img.shields.io/github/license/lmy414/magpie-agent-trae)](LICENSE)
 
-Native sync requires a verified Trae CN build. The sync process checks the SHA-256 hashes of both native libraries before writing models. Use manual setup if the build fails verification.
+[Overview](#overview) · [Compatibility](#compatibility-and-dual-channel-verification) · [Install](#install-and-update) · [How it works](#how-it-works) · [Configuration](#configuration-and-environment-variables) · [CLI](#cli-reference) · [Diagnostics](#diagnostics-and-state-files) · [Security](#security-and-privacy-boundaries)
 
-| Platform and Trae CN version | Integration | Validation |
-| --- | --- | --- |
-| Windows 3.4.18 | Native sync on verified installs | Catalog sync and DeepSeek chat were verified in 0.3.x. |
-| Windows 3.4.20 | Native sync on verified installs | Model creation, updates, deletion, and readback were verified in 0.3.x. |
-| Windows 3.4.24 | Native sync on verified installs | In 0.4.0, credentials and the sign-in session were verified. A temporary model was added, listed, and deleted using a real account, and the test entry was cleaned up. |
-| Windows 3.4.25 (build 2.3.108162) | Native sync on verified installs | Verified background sync and Trae account catalog readback for four existing models. |
-| macOS 3.4.20 | Native sync on standard installs | The reviewer verified model addition and removal, confirmed that client files were unchanged, and verified that the application’s code signature remained valid. |
-| Other versions or builds (including macOS 3.4.24 and 3.4.25) | Manual setup | Native sync is unverified. |
-| Linux | Desktop integration is unverified | CI runs portable unit tests. |
+</div>
 
-The standard Windows path is `%LOCALAPPDATA%\Programs\Trae CN`. The plugin also discovers Windows installs registered at other paths. For a moved installation, set `TRAE_APP` to the resources directory containing `product.json`. Thanks to CN-P5 for sharing the Windows multi-drive discovery approach in [Magpie Trae Evergreen](https://github.com/CN-P5/magpie-trae-evergreen).
+## Overview
 
-The standard macOS locations are `/Applications/Trae CN.app` and `~/Applications/Trae CN.app`. Use manual setup for macOS installs at other locations.
+The plugin runs a loopback bridge on `127.0.0.1` and forwards Trae model requests to the Magpie gateway. On supported Trae CN builds it also writes the Magpie catalog into the Trae account service, so models appear in Trae's model picker. Synced entries end in `· Magpie`.
 
-## Installation
-
-Install and sign in to Trae CN, then configure a working model in Magpie. Install the plugin with this command.
-
-```sh
-magpie plugin add "github:lmy414/magpie-agent-trae#v0.4.1"
-```
-
-You can also download `magpie-agent-trae-0.4.1.tgz` from the release page, verify its SHA-256 checksum, and extract it. Run `magpie plugin add .` from the extracted `package` directory. [Releases](https://github.com/lmy414/magpie-agent-trae/releases)
-
-Enable Trae on Magpie’s Agents page. If Trae is hidden, expand the remaining agents at the bottom of the list. The plugin uses `dir: '~/.trae-cn'` for discovery on Windows and macOS. `~/.trae-cn` is Trae’s cross-platform product data directory.
-
-### Native sync
-
-Once the initial sync finishes, open Trae’s model picker and select an entry ending in `· Magpie`. Installation requires no Trae restart.
-
-**An already-open picker keeps its current list.** After adding or removing a model in Magpie, wait for sync to finish, then close and reopen the picker. Switching projects or restarting Trae also makes Trae re-read the catalog. This behavior applies on both Windows and macOS.
-
-### Manual setup
-
-Run `magpie-trae setup` for the local bridge URL and token, then `magpie-trae models` for the available model IDs. From a source checkout, you can use `node cli.mjs setup` and `node cli.mjs models`.
-
-Under **Settings → Models** in Trae, add an OpenAI Chat Completions custom model, enable the full URL option, and enter the bridge URL, local token, and model ID. Add, edit, or remove these entries in Trae’s settings. [Trae model settings](https://docs.trae.cn/work_models)
-
-Keep Magpie running and Trae signed in. Restart Magpie after moving or upgrading Trae so the plugin can detect the installation again. Install only one of the standalone and community packages to avoid two runtimes managing the same configuration.
-
-## Features
-
-Catalog and capability sync, along with cleanup on model removal or disconnect, apply to builds with native sync. Manually configured models can also use the local bridge.
-
-| Feature | Behavior |
+| Capability | Behavior |
 | --- | --- |
 | Model catalog | Syncs Magpie models and routing groups for selection in Trae |
 | Model capabilities | Syncs image support, context length, output length, and reasoning effort levels |
 | Request forwarding | Preserves streaming, images, tool calls, and reasoning parameters |
-| Catalog updates | Writes to the Trae account catalog and reads it back. Trae re-reads the catalog when you reopen the picker, switch projects, or restart Trae |
+| Catalog updates | Writes to the Trae account catalog and reads it back. Trae re-reads it when you reopen the picker, switch projects, or restart |
 | Removal and disconnect | Deletes unedited entries the plugin created and restores the previous configuration of entries it adopted |
-| Library | Syncs selected rules, skills, and MCP servers from Magpie Library. On macOS, only rules and skills sync automatically |
+| Library | Syncs selected rules, skills, and MCP servers from Magpie Library. On macOS only rules and skills sync automatically |
+| Update check | A notify-only version check plus the manual `magpie-trae update` command |
 
-Image support, tool calls, and reasoning depend on the upstream model. The bridge passes through upstream errors such as expired plans, rate limits, and insufficient balances.
+Image support, tool calls, and reasoning depend on the upstream model. Upstream errors such as expired plans, rate limits, and insufficient balances are passed through unchanged.
 
-### macOS Library limitation
+## Compatibility and Dual-Channel Verification
 
-`$APPDATA` is empty on macOS, so `$APPDATA/Trae CN/User/mcp.json` expands to the absolute path `/Trae CN/User/mcp.json`. Magpie hits a read-only filesystem error when it tries to create `/Trae CN`, so it cannot write the MCP configuration automatically. Rules and skills use `~/.trae-cn` and still sync.
+Trae CN encrypts credentials with material embedded in two installed native libraries (`harness.dll` and `ai_agent.dll` on Windows, `libharness.dylib` and `libai_agent.dylib` on macOS). The plugin scans both read-only, derives the AES-256-GCM parameters, and encodes the local bridge token and empty SK. The package ships neither library nor any key.
+
+Credential verification has two channels. Both finish before anything is written to the cloud.
+
+| Channel | Builds | Evidence | `trust` value |
+| --- | --- | --- | --- |
+| Channel 1: verified whitelist | The fixed builds below | SHA-256 of both native libraries matches the hashes recorded at release | `verified` |
+| Channel 2: evergreen `3.4.x` | Other `3.4.x` builds | Structural markers and cross-library checks pass, then an existing `ak` in the account must decrypt | `evergreen` → `cryptographically_verified` / `cached` |
+
+### Verified builds
+
+| Platform and version | Build | Validation |
+| --- | --- | --- |
+| Windows 3.4.18 | — | Catalog sync and DeepSeek chat verified in 0.3.x |
+| Windows 3.4.20 | — | Model creation, updates, deletion, and readback verified in 0.3.x |
+| Windows 3.4.24 | — | Credentials and sign-in session verified in 0.4.0. A temporary model was added, listed, and deleted with a real account, then cleaned up |
+| Windows 3.4.25 | 2.3.108162 | Background sync and account catalog readback verified for four existing models |
+| Windows 3.4.28 | 2.3.110868 | Both DLL SHA-256 hashes, local session reading, catalog readback for four models, and `ak` decryption verified |
+| macOS 3.4.20 | — | A reviewer verified model addition and removal, confirmed unchanged client files, and checked the app code signature |
+
+macOS native sync requires a standard install at `/Applications/Trae CN.app` or `~/Applications/Trae CN.app`. Use manual setup for other macOS locations.
+
+### The three checks on channel 2
+
+1. **Structure and cross-check**: each locator marker must occur exactly once, the 84-character and 94-character hex runs on Windows must corroborate each other, and the 94-character runs in both macOS dylibs must be identical.
+2. **Account `ak` decryption**: an existing `ak` in the account catalog must pass authenticated AES-256-GCM decryption with the derived key (its plaintext may be a user's own API key or the local bridge token). One match proves the client's encryption scheme is unchanged.
+3. **Readback after write**: after creating a model the catalog is read back, and its `ak` must decrypt with the same key.
+
+### Cold start and circuit breaker
+
+| Situation | Behavior |
+| --- | --- |
+| The account has `ak` values, none decrypt | Throws `trae_credential_key_unverified`; no model is written |
+| The catalog is empty and empty catalogs are allowed | Writes provisionally as `empty_catalog_provisional`. After the first model reads back, the build is recorded and cached |
+| The catalog is empty and empty catalogs are refused | Throws `trae_credential_empty_catalog_unverified`; no model is written |
+| A build that passed verification | Cached in `~/.config/magpie-trae/verified-builds.json` with only the two library SHA-256 values |
+
+The cache shape is `{ "version": 1, "builds": { "win32:3.4.26": { "version", "platform", "harness", "legacy", "verifiedAt" } } }`. On the next launch only an exact hash match hits; a Trae upgrade or a modified library invalidates it.
+
+### Strict mode
+
+Channel 2 is on by default. With `MAGPIE_TRAE_STRICT_BUILD_GUARD=1` or the `"strictBuildGuard": true` plugin option, only whitelisted builds use native sync and everything else falls back to manual setup. This suits environments pinned to known builds.
+
+When `applicationName` exists and is not `trae-cn`, the client is treated as a non-Trae CN install and uses manual setup without reading the native libraries.
+
+## Install and Update
+
+Install and sign in to Trae CN, configure a working model in Magpie, then install the plugin from GitHub Releases:
+
+```sh
+magpie plugin add "github:lmy414/magpie-agent-trae#v0.4.2"
+```
+
+### Version check and manual upgrade
+
+The plugin checks GitHub Releases at most once every 6 hours (with ETag caching) and **only notifies; it never installs**. When a newer release exists, it logs one hint and reports both versions in the `update` field of `/health`. Upgrading stays your decision.
+
+```sh
+magpie-trae update --check   # check GitHub Releases only
+magpie-trae update           # check and hand the latest release tag to Magpie
+```
+
+Set `MAGPIE_TRAE_NO_UPDATE_CHECK=1` or the `"updateCheck": false` plugin option to turn the check off.
+
+### Other install paths
+
+| Method | Command | Use |
+| --- | --- | --- |
+| GitHub Release | `magpie plugin add "github:lmy414/magpie-agent-trae#v0.4.2"` | Default; installs a published release tag |
+| Track main | `magpie plugin add "github:lmy414/magpie-agent-trae"` | Follows the `main` branch; works with `magpie plugin update` |
+| Offline | Download `magpie-agent-trae-0.4.2.tgz`, verify its SHA-256, extract it, then run `magpie plugin add .` from the `package` directory | No network access |
+
+The release page carries the `.tgz` and `SHA256SUMS.txt`: [Releases](https://github.com/lmy414/magpie-agent-trae/releases)
+
+### Turning it on
+
+Enable Trae on Magpie's Agents page. If Trae is hidden, expand the remaining agents at the bottom of the list. The plugin uses `dir: '~/.trae-cn'` for discovery on Windows and macOS; that is Trae's cross-platform product data directory.
+
+After the initial sync, open Trae's model picker and select an entry ending in `· Magpie`. No Trae restart is required. **An already-open picker keeps its current list**: after adding or removing models in Magpie, wait for sync, then close and reopen the picker, or switch projects, or restart Trae.
+
+### Manual setup
+
+Run `magpie-trae setup` for the bridge URL and local token, and `magpie-trae models` for model IDs. From a source checkout use `node cli.mjs setup` and `node cli.mjs models`.
+
+Under **Settings → Models** in Trae, add an OpenAI Chat Completions custom model, enable the full URL option, and enter the bridge URL, local token, and model ID. Manage those entries in Trae's settings afterwards. [Trae model settings](https://docs.trae.cn/work_models)
+
+Keep Magpie running and Trae signed in. Restart Magpie after moving or upgrading Trae so the plugin detects the installation again. Install only one of the standalone and community packages so two runtimes never manage the same configuration.
 
 ## How it works
 
-The diagram shows how the plugin routes chat requests, syncs the catalog, and uses credentials. Trae reads the synced catalog when you reopen the model picker, switch projects, or restart Trae. Diagram labels are in Chinese.
+The diagram shows chat routing, catalog sync, and credential use.
 
 ![Magpie and Trae chat routing, catalog sync, and credential use](assets/architecture.zh-CN.svg)
 
 ### How models reach Trae
 
-`connect()` returns the Magpie gateway URL, key, and selected model capabilities. The Magpie host writes them to `~/.config/magpie-trae/connection.json`. Trae’s discovery directory is separate, so clearing the model selection leaves that directory in place. [`trae.agent.js`](trae.agent.js)
+`connect()` returns the Magpie gateway URL, key, and selected model capabilities; the Magpie host writes them to `~/.config/magpie-trae/connection.json`. Trae's discovery directory is separate, so clearing the model selection leaves it in place. [`trae.agent.js`](trae.agent.js)
 
-The sync process converts selected models to Trae custom model entries and writes them to Trae’s account service. The entries point to the local bridge. The plugin calls the model management API using the existing local Trae session and leaves Trae’s SQLite model cache untouched. [`sync.mjs`](sync.mjs), [`trae-api.mjs`](trae-api.mjs)
+The sync process converts selected models to Trae custom model entries and writes them to the Trae account service. The entries point at the local bridge. The plugin calls the model management API with the existing local Trae session and never writes Trae's SQLite model cache. [`sync.mjs`](sync.mjs), [`trae-api.mjs`](trae-api.mjs)
 
-Trae requires its native encoding for the local token and the empty secret key (SK). The plugin checks the SHA-256 hashes of two installed native libraries (DLLs on Windows and dynamic libraries on macOS) and reads the encoding parameters from them. The package excludes Trae’s libraries and embedded keys. [`trae-local-token.mjs`](trae-local-token.mjs)
+Credential verification completes before the local token and empty SK are encoded into the native format. [`trae-local-token.mjs`](trae-local-token.mjs)
 
 ### How chat requests are forwarded
 
-Trae’s cloud still orchestrates TraeWork sessions. Model requests reach the local bridge through Trae’s reverse tunnel, then Magpie calls the upstream according to its provider and routing configuration.
+Trae's cloud still orchestrates TraeWork sessions. Model requests reach the local bridge through Trae's reverse tunnel, then Magpie calls the upstream according to its provider and routing configuration.
 
 The bridge listens on `127.0.0.1:3498` by default and accepts only local requests. It rejects browser `Origin` headers and checks the local `Host`, local token, and selected model ID. It forwards with the Magpie gateway key and preserves the request body and response stream. If the downstream connection closes early, the bridge closes the corresponding upstream request. [`bridge.mjs`](bridge.mjs)
 
 ### Sync and rollback
 
-The diagram shows how the plugin syncs models, when Trae reads the catalog, and how the plugin rolls back changes on model removal or disconnect. Diagram labels are in Chinese.
-
 ![Model sync, when Trae reads the catalog, and disconnect rollback](assets/lifecycle.zh-CN.svg)
 
-The sync process checks the connection configuration every 5 seconds. If the configuration stays the same, it rechecks the Trae account catalog every 60 seconds. API requests and readback take additional time. [`sync.mjs`](sync.mjs)
+The sync process checks the connection configuration every 5 seconds. While the configuration stays the same it rechecks the Trae account catalog every 60 seconds. API requests and readback take additional time, so the check interval is not the sync duration.
 
-The plugin records each pending write before calling the API, then verifies it by reading the catalog. If a response is lost, the next sync checks the catalog before deciding whether to retry. On removal or disconnect, the plugin acts only on entries in the journal. It preserves user-edited entries and reports `model_edited_in_trae`. If the account changes, the plugin stops using the old account’s journal.
+The plugin records each pending write before calling the API, then verifies it with a readback. If a response is lost, the next sync reads the catalog before deciding whether to retry. On removal or disconnect it acts only on journaled entries. It preserves user-edited entries and reports `model_edited_in_trae`. If the account changes, the plugin stops using the old account's journal.
 
-## Rollback and uninstall
+## Configuration and Environment Variables
 
-- For manual setup, disable Trae in Magpie and remove unwanted manual entries under **Settings → Models** in Trae before uninstalling.
-- For native sync, disable Trae in Magpie and wait for the sync status to become `disconnected` before uninstalling. Keep `managed-models.json` until rollback finishes.
+Plugin options live in Magpie's plugin configuration; environment variables belong to the environment that starts Magpie. Options take precedence over environment variables.
 
-### Legacy client cleanup
+| Name | Type | Default | Description |
+| --- | --- | --- | --- |
+| `port` | option | `3498` | Bridge port; listens on `127.0.0.1` only |
+| `strictBuildGuard` | option | `false` | Accept only whitelisted builds, disabling the evergreen `3.4.x` channel |
+| `allowUnverifiedEmptyCatalog` | option | `true` | Allow a provisional write when the account catalog is empty, verified by readback |
+| `updateCheck` | option | `true` | Enable the notify-only version check |
+| `TRAE_APP` | env | — | Resources directory containing `product.json` for a non-standard install |
+| `MAGPIE_TRAE_PORT` | env | `3498` | Port the `magpie-trae` CLI queries on `/health` |
+| `MAGPIE_TRAE_STRICT_BUILD_GUARD` | env | unset | `1` equals `strictBuildGuard: true` |
+| `MAGPIE_TRAE_REQUIRE_EXISTING_AK` | env | unset | `1` equals `allowUnverifiedEmptyCatalog: false` |
+| `MAGPIE_TRAE_NO_UPDATE_CHECK` | env | unset | `1` disables the built-in version check |
+| `MAGPIE_BIN` | env | — | Magpie executable used by `magpie-trae update` |
 
-The plugin modifies Trae client files only when you run the command to clean up 0.3.x leftovers.
+On macOS, `TRAE_CN_APP_ROOT` can also point at the resources directory.
 
-Older Windows installs may have a loader appended to `out/main.js`. For a standard Windows install, run `node cli.mjs restore-client` from a source checkout. The command removes the loader suffix only if it exactly matches the old version and deletes `out/magpie-model-refresh.cjs`. On macOS, the command reports `not_needed`.
+Default options in `package.json`:
 
-## Sessions and usage
+```json
+{
+  "magpie": {
+    "options": {
+      "port": 3498,
+      "strictBuildGuard": false,
+      "allowUnverifiedEmptyCatalog": true,
+      "updateCheck": true
+    }
+  }
+}
+```
 
-Magpie records bridge requests under `trae-local`. The bridge maps a valid session ID to `X-Magpie-Session` so usage can be grouped across models within the same session. Requests without an ID count individually. The bridge does not import Trae’s local history. Magpie settings control conversation text recording.
+## CLI Reference
 
-After a request, run `node cli.mjs status` to see `lastRequest.sessionHeader`. The field shows the header name the bridge recognized. `null` means the request had no usable session header.
-
-## Diagnostics
-
-Run `magpie-trae status` for bridge and sync status, and `magpie-trae models` for models available through the bridge. From a source checkout, you can use `node cli.mjs status` and `node cli.mjs models`.
-
-| File | Location |
+| Command | Purpose |
 | --- | --- |
-| Connection configuration | `~/.config/magpie-trae/connection.json` |
-| Model recovery journal | `managed-models.json` in the same directory |
-| Sync status | `sync-status.json` in the same directory |
+| `magpie-trae status` | Print `/health`: connection, sync state, `trust` channel, and the last request |
+| `magpie-trae models` | Print the models the bridge currently serves |
+| `magpie-trae setup` | Show platform, version, mode, `trust` channel, and the manual setup URL and token |
+| `magpie-trae update [--check]` | Check GitHub Releases; without `--check`, hand the latest release tag to `magpie plugin add` |
+| `magpie-trae serve` | Run only the bridge, without native sync, for troubleshooting |
+| `magpie-trae restore-client` | Clean up only the 0.3.x Windows client loader |
 
-`~` denotes the current user’s home directory, which is `%USERPROFILE%` on Windows. `node cli.mjs restore-client` is only for the separate cleanup of 0.3.x Windows leftovers. To roll back model configuration, follow the uninstall steps above.
+`update` prints JSON. `action` is one of `checked`, `up_to_date`, `updated`, `failed`, or `error`. Only `failed` and `error` set exit code 1. A failed install includes a `hint` you can run by hand.
 
-Connection configuration and recovery journals may contain credentials. For issue reports, share the plugin and Trae versions, error codes, and status information with credentials removed.
+## Diagnostics and State Files
 
-## Development and validation
+Run `magpie-trae status` for bridge and sync state, and `magpie-trae models` for the model list. `~` is the current user's home directory, `%USERPROFILE%` on Windows.
 
-Version 0.4.1 passed 66 unit tests on Windows. Run `npm test` with Node.js 20 or later. No npm dependencies are required. Use `npm pack` to check the package contents.
+| File | Location | Contents |
+| --- | --- | --- |
+| Connection | `~/.config/magpie-trae/connection.json` | Magpie gateway URL, key, and selected models; may contain credentials |
+| Recovery journal | `~/.config/magpie-trae/managed-models.json` | Sync journal used to roll back on disconnect; may contain credentials |
+| Sync status | `~/.config/magpie-trae/sync-status.json` | State, model count, error code, `trust` channel |
+| Credential cache | `~/.config/magpie-trae/local-credential.json` | Encoded local bridge token, bound to the current build |
+| Build cache | `~/.config/magpie-trae/verified-builds.json` | Only the two library SHA-256 values and the verification time |
+| Update status | `~/.config/magpie-trae/update-status.json` | Current version, latest version, source, and check time |
 
-`npm run acceptance` requires a local Magpie installation and its Bun host. The script uses a temporary home and local test servers to check Agent registration, catalog changes, forwarding, and Library restoration. It does not call real model accounts.
+The state directory is `0700` and files are `0600`.
 
-The long-session `3003 / SSE finish` error remains open. Diagnostics observed failed continuation after a tool result was submitted and HTTP 500 responses from Trae’s cloud. The root cause is unconfirmed.
+| Error code | Meaning | Action |
+| --- | --- | --- |
+| `trae_credential_version_unsupported` | Version is outside the whitelist and does not qualify for evergreen `3.4.x` (or strict mode is on) | Upgrade the plugin, or use manual setup |
+| `trae_credential_build_unsupported` | Library hashes of a whitelisted build do not match | Check the Trae install; reinstall if needed |
+| `trae_credential_key_unverified` | The account has `ak` values, none decrypt with the local key | No model is written. Upgrade the plugin and retry |
+| `trae_credential_empty_catalog_unverified` | Catalog is empty and provisional writes are disabled | Create a custom model in Trae first, or allow an empty catalog |
+| `trae_credential_profile_unknown` | A locator marker is missing or ambiguous, or the cross-library check failed | Check the install; upgrade the plugin |
+| `trae_credential_self_check_failed` | An encoded value does not decode back | Upgrade the plugin and report the logs |
+| `model_edited_in_trae` | An entry was edited by hand in Trae | The plugin keeps it and stops overwriting |
+| `trae_account_changed` | The signed-in account differs from the journal | The plugin stops using the old journal; confirm the account and resync |
+| `trae_journal_scope_changed` | The enterprise tenant or API origin changed | Return to the recorded scope to finish withdrawal, or disconnect and reconnect |
 
-## License and sources
+For issue reports, share the plugin and Trae versions, error codes, and status information with credentials removed. Connection and recovery files may contain credentials; do not upload them.
 
-The project uses the MIT license and ships without Trae client files. See the license, the attribution for the reused community login-state decoder, and the notice for the Trae icon. [LICENSE](LICENSE), [THIRD_PARTY.md](THIRD_PARTY.md), [ASSET_NOTICE.md](ASSET_NOTICE.md)
+## Rollback, Uninstall, and Legacy Cleanup
 
-The adapter uses Magpie’s Agent interface and references the community plugins. [Magpie Agent docs](https://usemagpie.ai/docs/plugins#agents), [Magpie community plugins](https://github.com/magpie-community/plugins)
+- Manual setup: disable Trae in Magpie, remove unwanted manual entries under **Settings → Models** in Trae, then uninstall the plugin.
+- Native sync: disable Trae in Magpie, wait for the sync status to become `disconnected`, then uninstall. Keep `managed-models.json` until rollback finishes.
+- Roll back a version: `magpie plugin add "github:lmy414/magpie-agent-trae#v0.4.1"`, or use the matching `.tgz`.
+
+### Legacy 0.3.x cleanup
+
+The plugin modifies Trae client files only when you run the cleanup command.
+
+Older Windows installs may have a loader appended to `out/main.js`. For a standard Windows install, run `node cli.mjs restore-client` from a source checkout. It removes the loader only if it exactly matches the old version, and deletes `out/magpie-model-refresh.cjs`. On macOS the command reports `not_needed`.
+
+`restore-client` only cleans 0.3.x leftovers; it does not restore model configuration.
+
+## Security and Privacy Boundaries
+
+| Boundary | Constraint |
+| --- | --- |
+| Network | The bridge listens on `127.0.0.1`, rejects browser `Origin`, and validates the local `Host` |
+| Local auth | `Authorization` must equal the public local bridge marker, which is not an upstream key |
+| Upstream key | The Magpie gateway key lives only in `connection.json`, is used only when forwarding, and never reaches logs or `/health` |
+| Trae sign-in | Only the existing local session is read; no login, renewal, or modification |
+| Native libraries | Read-only scans; the package ships no Trae client files and no embedded keys |
+| Key material | Never stored, printed, or committed. The build cache holds only two library SHA-256 values |
+| Cloud writes | Only entries this plugin created or adopted; Trae's SQLite cache is never written |
+| Update check | Queries only GitHub Releases API (with ETag caching), and only notifies; it never installs |
+
+## Development and Validation
+
+Node.js 20 or later is required. No npm dependencies are needed.
+
+```sh
+npm test              # unit tests
+npm run acceptance    # requires a local Magpie and its Bun host
+npm pack --dry-run    # inspect the package contents
+```
+
+`npm test` covers credential channels, dual-library scanning and hash verification, the circuit breaker, cold start, the sync journal, rollback, bridge authentication, and update checks. `npm run acceptance` uses a temporary home and local test servers to check Agent registration, catalog changes, forwarding, and Library restoration without calling real model accounts.
+
+### Known issue
+
+The long-session `3003 / SSE finish` error remains open. Diagnostics observed a failed continuation after a tool result was submitted, and HTTP 500 responses from Trae's cloud. The root cause is unconfirmed.
+
+## License and Acknowledgments
+
+The project uses the MIT license and ships without Trae client files. The login-state decoder comes from a community implementation, and icon attribution is documented separately. [LICENSE](LICENSE), [THIRD_PARTY.md](THIRD_PARTY.md), [ASSET_NOTICE.md](ASSET_NOTICE.md)
+
+Windows multi-drive discovery follows CN-P5's [Magpie Trae Evergreen](https://github.com/CN-P5/magpie-trae-evergreen). The adapter uses Magpie's Agent interface and references the community plugins. [Magpie Agent docs](https://usemagpie.ai/docs/plugins#agents), [Magpie community plugins](https://github.com/magpie-community/plugins)
