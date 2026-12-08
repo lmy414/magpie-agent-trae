@@ -55,6 +55,7 @@ Credential verification has two channels. Both finish before anything is written
 | Windows 3.4.25 | 2.3.108162 | Background sync and account catalog readback verified for four existing models |
 | Windows 3.4.28 | 2.3.110868 | Both DLL SHA-256 hashes, local session reading, catalog readback for four models, and `ak` decryption verified |
 | macOS 3.4.20 | — | A reviewer verified model addition and removal, confirmed unchanged client files, and checked the app code signature |
+| macOS 3.4.28 | — | Both dylib SHA-256 hashes, credential derivation, catalog readback for four models, and one chat request verified |
 
 macOS native sync requires a standard install at `/Applications/Trae CN.app` or `~/Applications/Trae CN.app`. Use manual setup for other macOS locations.
 

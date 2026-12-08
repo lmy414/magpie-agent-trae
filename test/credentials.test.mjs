@@ -95,7 +95,7 @@ const derivedKey = () => {
 test('every released build is still pinned by its dual-library hash', () => {
   const source = fs.readFileSync(new URL('../trae-local-token.mjs', import.meta.url), 'utf8');
   const block = source.slice(source.indexOf('const VERIFIED_BUILDS'), source.indexOf('let cachedProfile'));
-  for (const version of ['3.4.18', '3.4.20', '3.4.24', '3.4.25', '3.4.28', '3.4.20-darwin']) {
+  for (const version of ['3.4.18', '3.4.20', '3.4.24', '3.4.25', '3.4.28', '3.4.20-darwin', '3.4.28-darwin']) {
     assert.match(block, new RegExp(`'${version.replaceAll('.', '\\.')}':\\s*\\{\\s*harness: '[a-f0-9]{64}',\\s*legacy: '[a-f0-9]{64}'`));
   }
 });
@@ -248,8 +248,10 @@ test('the macOS scanner needs identical 94-character runs in both dylibs', t => 
   const material = `${MATERIAL.key}${MATERIAL.aad}${MATERIAL.salt}`;
   assert.equal(material.length, 94);
   fs.writeFileSync(path.join(app, 'product.json'), JSON.stringify({ appVersion: '3.4.26', applicationName: 'trae-cn' }));
-  // The harness marker is followed by 8 bytes, then the 94-character run; the
-  // legacy library keeps the whole run immediately before its marker.
+  // The harness marker is followed by unrelated literals, then the 94-character
+  // run; the gap is build-dependent (8 bytes on 3.4.20, 206 on 3.4.28), so the
+  // scanner must not depend on a fixed skip. The legacy library keeps the whole
+  // run immediately before its marker.
   fs.writeFileSync(path.join(modules, 'libharness.dylib'), `random too short${'FIXTURE0'}${material}`);
   fs.writeFileSync(path.join(modules, 'libai_agent.dylib'), `${material}ciphertext too short`);
   const profile = readNativeCredentialProfile({ platform: 'darwin', home });
@@ -259,6 +261,13 @@ test('the macOS scanner needs identical 94-character runs in both dylibs', t => 
   assert.deepEqual(profile.key, expected.key); assert.deepEqual(profile.aad, expected.aad);
   assert.equal(decodeCredential(encodeCredential(LOCAL_TOKEN, profile), profile), LOCAL_TOKEN);
 
+  // A wider gap, as shipped by 3.4.28, still resolves to the same run.
+  const wide = 'x'.repeat(206);
+  fs.writeFileSync(path.join(modules, 'libharness.dylib'), `random too short${wide}${material}`);
+  const shifted = readNativeCredentialProfile({ platform: 'darwin', home });
+  assert.deepEqual(shifted.key, expected.key);
+  assert.deepEqual(shifted.aad, expected.aad);
+
   // A one-character divergence is rejected before any key is derived.
   const divergent = `${material.slice(0, 93)}${material.endsWith('d') ? 'e' : 'd'}ciphertext too short`;
   fs.writeFileSync(path.join(modules, 'libai_agent.dylib'), divergent);
@@ -266,4 +275,27 @@ test('the macOS scanner needs identical 94-character runs in both dylibs', t => 
   // The strict guard still demands a whitelisted macOS build.
   fs.writeFileSync(path.join(modules, 'libai_agent.dylib'), `${material}ciphertext too short`);
   assert.throws(() => readNativeCredentialProfile({ platform: 'darwin', home, strict: true }), /trae_credential_version_unsupported/);
+});
+
+test('the macOS harness must carry the legacy run near its marker', t => {
+  const home = tmp(t, 'trae-darwin-harness-');
+  const app = path.join(home, 'Applications/Trae CN.app/Contents/Resources/app');
+  const modules = path.join(app, 'modules/ai-agent');
+  fs.mkdirSync(modules, { recursive: true });
+  const material = `${MATERIAL.key}${MATERIAL.aad}${MATERIAL.salt}`;
+  fs.writeFileSync(path.join(app, 'product.json'), JSON.stringify({ appVersion: '3.4.26', applicationName: 'trae-cn' }));
+  fs.writeFileSync(path.join(modules, 'libai_agent.dylib'), `${material}ciphertext too short`);
+
+  // Missing from the harness entirely.
+  fs.writeFileSync(path.join(modules, 'libharness.dylib'), `random too short${'FIXTURE0'}`);
+  assert.throws(() => readNativeCredentialProfile({ platform: 'darwin', home }), /trae_credential_profile_unknown/);
+
+  // Present twice past the marker, so the location is ambiguous.
+  fs.writeFileSync(path.join(modules, 'libharness.dylib'),
+    `random too short${material}${'FIXTURE0'}${material}`);
+  assert.throws(() => readNativeCredentialProfile({ platform: 'darwin', home }), /trae_credential_profile_unknown/);
+
+  // Present, but far outside the window a shifted run could occupy.
+  fs.writeFileSync(path.join(modules, 'libharness.dylib'), `random too short${'x'.repeat(8192)}${material}`);
+  assert.throws(() => readNativeCredentialProfile({ platform: 'darwin', home }), /trae_credential_profile_unknown/);
 });

@@ -11,6 +11,12 @@ const HARNESS_MARKER = Buffer.from('key too shortrandom too short');
 // 94-character hex run (64 hex key + 10-digit AAD + 20 hex salt).
 const DARWIN_HARNESS_MARKER = Buffer.from('random too short');
 const DARWIN_LEGACY_MARKER = Buffer.from('ciphertext too short');
+// The distance between the harness marker and the material is not stable: Trae
+// 3.4.28 inserts 206 bytes of unrelated literals there, where earlier builds
+// had 8. The legacy dylib still keeps the run immediately before its marker, so
+// its 94 bytes anchor the search; the harness copy only has to occur once
+// inside this window past the marker.
+const DARWIN_HARNESS_WINDOW = 4096;
 const EVERGREEN_VERSION = /^3\.4\.\d+$/;
 const VERIFIED_BUILDS = {
   '3.4.18': {
@@ -36,6 +42,10 @@ const VERIFIED_BUILDS = {
   '3.4.20-darwin': {
     harness: '5fb006899278fc9541f1df966762372b413d5b799dab55cdb0dd89e535bfdb37',
     legacy: 'e819bda4c750dd4d42127ba853e8a2902f18159a876ce67daaab8c8834abbb67',
+  },
+  '3.4.28-darwin': {
+    harness: '5e8ee7ccac4d1eed73d5169fb1c645054b21c3fd2fc97c74e0d87ce3ad596295',
+    legacy: '9741c8d1291abd8d141dd349969bdc40f2935e2fab2dcafc539b90d85310d035',
   },
 };
 let cachedProfile;
@@ -72,6 +82,40 @@ function inspect(file, marker, { before = 0, skip = 0, length } = {}) {
   } finally { fs.closeSync(fd); }
   if (candidates.length !== 1) throw new Error('trae_credential_profile_unknown');
   return { prefix: candidates[0], digest: hash.digest('hex') };
+}
+
+/**
+ * inspectDarwinHarness hashes a macOS harness dylib and locates the copy of the
+ * credential material that follows its panic marker. The material read from the
+ * legacy dylib is the needle, so a run shifted by neighbouring bytes cannot be
+ * mistaken for it. Exactly one occurrence may fall inside the window; hits are
+ * tracked by absolute offset because each window re-reads the previous tail.
+ */
+function inspectDarwinHarness(file, marker, material) {
+  const fd = fs.openSync(file, 'r'), hash = createHash('sha256');
+  const chunk = Buffer.alloc(1024 * 1024), hits = new Set();
+  const keep = marker.length + DARWIN_HARNESS_WINDOW + material.length + 64;
+  let tail = Buffer.alloc(0), seen = 0;
+  try {
+    let count;
+    while ((count = fs.readSync(fd, chunk, 0, chunk.length, null)) > 0) {
+      const current = chunk.subarray(0, count); hash.update(current);
+      const window = Buffer.concat([tail, current]), windowStart = seen - tail.length;
+      let at = -1;
+      while ((at = window.indexOf(marker, at + 1)) >= 0) {
+        const start = at + marker.length;
+        let hit = start - 1;
+        while ((hit = window.indexOf(material, hit + 1)) >= 0) {
+          if (hit - start > DARWIN_HARNESS_WINDOW) break;
+          hits.add(windowStart + hit);
+        }
+      }
+      seen += count;
+      tail = Buffer.from(window.subarray(-keep));
+    }
+  } finally { fs.closeSync(fd); }
+  if (hits.size !== 1) throw new Error('trae_credential_profile_unknown');
+  return { prefix: Buffer.from(material), digest: hash.digest('hex') };
 }
 
 /**
@@ -148,20 +192,19 @@ export function readNativeCredentialProfile({ local = process.env.LOCALAPPDATA, 
   const identity = [key, strict ? 'strict' : 'dual', cacheFile || '',
     ...files.map(file => { const s = fs.statSync(file); return `${file}:${s.size}:${s.mtimeMs}`; })].join('|');
   if (cachedProfile?.identity === identity) return cachedProfile;
-  const harness = layout.platform === 'darwin'
-    ? inspect(files[0], DARWIN_HARNESS_MARKER, { skip: 8, length: 94 })
-    : inspect(files[0], HARNESS_MARKER, { before: 84 });
   const legacy = layout.platform === 'darwin'
     ? inspect(files[1], DARWIN_LEGACY_MARKER, { before: 94 })
     : inspect(files[1], SOURCE_MARKER, { before: 94 });
+  const harness = layout.platform === 'darwin'
+    ? inspectDarwinHarness(files[0], DARWIN_HARNESS_MARKER, legacy.prefix)
+    : inspect(files[0], HARNESS_MARKER, { before: 84 });
   if (build && (harness.digest !== build.harness || legacy.digest !== build.legacy)) {
     throw new Error('trae_credential_build_unsupported');
   }
   let keyBytes, aad;
   if (layout.platform === 'darwin') {
-    // Both dylibs embed the same run on macOS; comparing them catches a
-    // candidate read off by a byte.
-    if (harness.prefix.subarray(0, 94).toString('ascii') !== legacy.prefix.toString('ascii')) throw new Error('trae_credential_profile_unknown');
+    // Both dylibs embed the same run on macOS; the harness copy is located by
+    // that run, so a byte-shifted candidate never reaches the derivation.
     ({ key: keyBytes, aad } = deriveDarwinMaterial(legacy.prefix));
   } else {
     const a = legacy.prefix.toString('ascii'), h = harness.prefix.toString('ascii');
