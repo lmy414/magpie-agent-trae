@@ -87,7 +87,7 @@ When `applicationName` exists and is not `trae-cn`, the client is treated as a n
 Install and sign in to Trae CN, configure a working model in Magpie, then install the plugin from GitHub Releases:
 
 ```sh
-magpie plugin add "github:lmy414/magpie-agent-trae#v0.4.2"
+magpie plugin add "github:lmy414/magpie-agent-trae#v0.4.3"
 ```
 
 ### Version check and manual upgrade
@@ -105,9 +105,9 @@ Set `MAGPIE_TRAE_NO_UPDATE_CHECK=1` or the `"updateCheck": false` plugin option 
 
 | Method | Command | Use |
 | --- | --- | --- |
-| GitHub Release | `magpie plugin add "github:lmy414/magpie-agent-trae#v0.4.2"` | Default; installs a published release tag |
+| GitHub Release | `magpie plugin add "github:lmy414/magpie-agent-trae#v0.4.3"` | Default; installs a published release tag |
 | Track main | `magpie plugin add "github:lmy414/magpie-agent-trae"` | Follows the `main` branch; works with `magpie plugin update` |
-| Offline | Download `magpie-agent-trae-0.4.2.tgz`, verify its SHA-256, extract it, then run `magpie plugin add .` from the `package` directory | No network access |
+| Offline | Download `magpie-agent-trae-0.4.3.tgz`, verify its SHA-256, extract it, then run `magpie plugin add .` from the `package` directory | No network access |
 
 The release page carries the `.tgz` and `SHA256SUMS.txt`: [Releases](https://github.com/lmy414/magpie-agent-trae/releases)
 
