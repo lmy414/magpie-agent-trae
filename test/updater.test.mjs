@@ -7,6 +7,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { isNewerVersion, checkForUpdates, readUpdateStatus, startUpdateChecker, findMagpieBin,
   runManualUpdate, REPO } from '../updater.mjs';
 
+const CURRENT_VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
+
 const quiet = () => {
   const log = console.log, error = console.error;
   const lines = [];
@@ -126,7 +128,7 @@ test('the notify-only checker logs once per new latest and never installs', asyn
   assert.deepEqual(seen, ['0.5.0']);
   const messages = cap.lines.filter(line => line.includes('Magpie Trae plugin update available'));
   assert.equal(messages.length, 1);
-  assert.match(messages[0], /v0\.4\.2 -> v0\.5\.0 \(GitHub Release\)/);
+  assert.ok(messages[0].includes(`v${CURRENT_VERSION} -> v0.5.0 (GitHub Release)`), messages[0]);
   assert.match(messages[0], /magpie-trae update/);
 });
 
