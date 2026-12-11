@@ -115,8 +115,8 @@ export async function syncModels({ paths = syncPaths(), app, port = 3498,
       }
     }
     let remote = await api.list();
-    // Prove the credential before any cloud write. A verified or cached profile
-    // passes directly; an evergreen profile needs one existing ak to decrypt.
+    // Verify the credential before cloud writes. Verified and cached builds
+    // pass directly. An unverified harness-only build needs an existing ak.
     // Disconnection only withdraws journaled entries, so it is never gated on
     // a profile that cannot be read from an installed client.
     let verification = null;
@@ -298,7 +298,8 @@ export function startModelSync(options = {}) {
       if (fresh) { console.error(`Trae model sync: ${code}${code === e.message ? '' : ` (${e.message})`}`); last = code; }
       // A newer release may cover a client this build cannot verify. Point at
       // the update path once instead of leaving only an opaque error code.
-      if (fresh && ['trae_credential_version_unsupported', 'trae_credential_key_unverified'].includes(code)) {
+      if (fresh && ['trae_credential_version_unsupported', 'trae_credential_build_unsupported',
+        'trae_credential_layout_unsupported', 'trae_credential_profile_unknown', 'trae_credential_key_unverified'].includes(code)) {
         const update = readUpdateStatus(paths.updateStatus);
         if (update?.available && update.latest) {
           console.error(`Trae model sync: a newer magpie-agent-trae v${update.latest} is available; ` +

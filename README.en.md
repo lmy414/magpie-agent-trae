@@ -36,14 +36,14 @@ Image support, tool calls, and reasoning depend on the upstream model. Upstream 
 
 ## Compatibility and Dual-Channel Verification
 
-Trae CN encrypts credentials with material embedded in two installed native libraries (`harness.dll` and `ai_agent.dll` on Windows, `libharness.dylib` and `libai_agent.dylib` on macOS). The plugin scans both read-only, derives the AES-256-GCM parameters, and encodes the local bridge token and empty SK. The package ships neither library nor any key.
+The plugin scans the installed Trae CN libraries read-only and encodes the local bridge token and empty SK with AES-256-GCM. Windows 3.4.33 provides all encoding parameters in `harness.dll`. Older Windows builds also use `ai_agent.dll`, and macOS uses `libharness.dylib` and `libai_agent.dylib`. The plugin reads the encoding parameters at runtime.
 
 Credential verification has two channels. Both finish before anything is written to the cloud.
 
 | Channel | Builds | Evidence | `trust` value |
 | --- | --- | --- | --- |
-| Channel 1: verified whitelist | The fixed builds below | SHA-256 of both native libraries matches the hashes recorded at release | `verified` |
-| Channel 2: evergreen `3.4.x` | Other `3.4.x` builds | Structural markers and cross-library checks pass, then an existing `ak` in the account must decrypt | `evergreen` → `cryptographically_verified` / `cached` |
+| Channel 1: verified whitelist | The fixed builds below | The library layout and SHA-256 hashes match the recorded build | `verified` |
+| Channel 2: evergreen `3.4.x` | Other `3.4.x` builds | The library structure matches and an existing account `ak` authenticates | `evergreen` → `cryptographically_verified` / `cached` |
 
 ### Verified builds
 
@@ -54,6 +54,7 @@ Credential verification has two channels. Both finish before anything is written
 | Windows 3.4.24 | — | Credentials and sign-in session verified in 0.4.0. A temporary model was added, listed, and deleted with a real account, then cleaned up |
 | Windows 3.4.25 | 2.3.108162 | Background sync and account catalog readback verified for four existing models |
 | Windows 3.4.28 | 2.3.110868 | Both DLL SHA-256 hashes, local session reading, catalog readback for four models, and `ak` decryption verified |
+| Windows 3.4.33 | 2.3.116726 | Harness SHA-256, agreement with the native encoder, local credential decryption, and a read-only account catalog query verified |
 | macOS 3.4.20 | — | A reviewer verified model addition and removal, confirmed unchanged client files, and checked the app code signature |
 | macOS 3.4.28 | — | Both dylib SHA-256 hashes, credential derivation, catalog readback for four models, and one chat request verified |
 
@@ -61,20 +62,20 @@ macOS native sync requires a standard install at `/Applications/Trae CN.app` or 
 
 ### The three checks on channel 2
 
-1. **Structure and cross-check**: each locator marker must occur exactly once, the 84-character and 94-character hex runs on Windows must corroborate each other, and the 94-character runs in both macOS dylibs must be identical.
-2. **Account `ak` decryption**: an existing `ak` in the account catalog must pass authenticated AES-256-GCM decryption with the derived key (its plaintext may be a user's own API key or the local bridge token). One match proves the client's encryption scheme is unchanged.
-3. **Readback after write**: after creating a model the catalog is read back, and its `ak` must decrypt with the same key.
+1. Check the library structure. In a dual-library layout, the two libraries must agree on the encoding parameters. A Windows harness-only layout requires a recognizable key block and a unique AAD instruction sequence in `harness.dll`.
+2. Authenticate an existing `ak` from the account catalog. One successful decryption verifies the build's encoding parameters.
+3. After creating a model, read the catalog back and check that the stored `ak` decrypts to the local bridge token.
 
 ### Cold start and circuit breaker
 
 | Situation | Behavior |
 | --- | --- |
 | The account has `ak` values, none decrypt | Throws `trae_credential_key_unverified`; no model is written |
-| The catalog is empty and empty catalogs are allowed | Writes provisionally as `empty_catalog_provisional`. After the first model reads back, the build is recorded and cached |
-| The catalog is empty and empty catalogs are refused | Throws `trae_credential_empty_catalog_unverified`; no model is written |
-| A build that passed verification | Cached in `~/.config/magpie-trae/verified-builds.json` with only the two library SHA-256 values |
+| A dual-library build has an empty catalog and allows provisional writes | Writes provisionally as `empty_catalog_provisional` and records the build after the first model reads back |
+| An unverified harness-only build has no existing `ak`, or a dual-library build disallows provisional writes | Throws `trae_credential_empty_catalog_unverified` before writing models |
+| An evergreen build passes verification | Saves its build fingerprints in `~/.config/magpie-trae/verified-builds.json` |
 
-The cache shape is `{ "version": 1, "builds": { "win32:3.4.26": { "version", "platform", "harness", "legacy", "verifiedAt" } } }`. On the next launch only an exact hash match hits; a Trae upgrade or a modified library invalidates it.
+Each cache entry contains `version`, `platform`, `harness`, `legacy`, and `verifiedAt`. The `harness` and `legacy` fields hold their respective library hashes. For a harness-only layout, `legacy` is `null`. A cache hit requires the same version, platform, and library fingerprints.
 
 ### Strict mode
 
@@ -161,7 +162,7 @@ Plugin options live in Magpie's plugin configuration; environment variables belo
 | --- | --- | --- | --- |
 | `port` | option | `3498` | Bridge port; listens on `127.0.0.1` only |
 | `strictBuildGuard` | option | `false` | Accept only whitelisted builds, disabling the evergreen `3.4.x` channel |
-| `allowUnverifiedEmptyCatalog` | option | `true` | Allow a provisional write when the account catalog is empty, verified by readback |
+| `allowUnverifiedEmptyCatalog` | option | `true` | Allow provisional writes to an empty catalog for evergreen dual-library builds |
 | `updateCheck` | option | `true` | Enable the notify-only version check |
 | `TRAE_APP` | env | — | Resources directory containing `product.json` for a non-standard install |
 | `MAGPIE_TRAE_PORT` | env | `3498` | Port the `magpie-trae` CLI queries on `/health` |
@@ -210,7 +211,7 @@ Run `magpie-trae status` for bridge and sync state, and `magpie-trae models` for
 | Recovery journal | `~/.config/magpie-trae/managed-models.json` | Sync journal used to roll back on disconnect; may contain credentials |
 | Sync status | `~/.config/magpie-trae/sync-status.json` | State, model count, error code, `trust` channel |
 | Credential cache | `~/.config/magpie-trae/local-credential.json` | Encoded local bridge token, bound to the current build |
-| Build cache | `~/.config/magpie-trae/verified-builds.json` | Only the two library SHA-256 values and the verification time |
+| Build cache | `~/.config/magpie-trae/verified-builds.json` | Library layout, SHA-256 hashes, and verification time |
 | Update status | `~/.config/magpie-trae/update-status.json` | Current version, latest version, source, and check time |
 
 The state directory is `0700` and files are `0600`.
@@ -218,10 +219,11 @@ The state directory is `0700` and files are `0600`.
 | Error code | Meaning | Action |
 | --- | --- | --- |
 | `trae_credential_version_unsupported` | Version is outside the whitelist and does not qualify for evergreen `3.4.x` (or strict mode is on) | Upgrade the plugin, or use manual setup |
-| `trae_credential_build_unsupported` | Library hashes of a whitelisted build do not match | Check the Trae install; reinstall if needed |
+| `trae_credential_build_unsupported` | Library layout or hashes differ from the verified build | Check the Trae installation and reinstall if needed |
+| `trae_credential_layout_unsupported` | A required library is missing or the layout is unsupported | Check the installation or use manual setup |
 | `trae_credential_key_unverified` | The account has `ak` values, none decrypt with the local key | No model is written. Upgrade the plugin and retry |
-| `trae_credential_empty_catalog_unverified` | Catalog is empty and provisional writes are disabled | Create a custom model in Trae first, or allow an empty catalog |
-| `trae_credential_profile_unknown` | A locator marker is missing or ambiguous, or the cross-library check failed | Check the install; upgrade the plugin |
+| `trae_credential_empty_catalog_unverified` | The catalog has no `ak` to verify and the build cannot write provisionally | Create a custom model in Trae first |
+| `trae_credential_profile_unknown` | Credential structure is missing or ambiguous, or cross-library checks failed | Check the installation and upgrade the plugin |
 | `trae_credential_self_check_failed` | An encoded value does not decode back | Upgrade the plugin and report the logs |
 | `model_edited_in_trae` | An entry was edited by hand in Trae | The plugin keeps it and stops overwriting |
 | `trae_account_changed` | The signed-in account differs from the journal | The plugin stops using the old journal; confirm the account and resync |
@@ -252,7 +254,7 @@ Older Windows installs may have a loader appended to `out/main.js`. For a standa
 | Upstream key | The Magpie gateway key lives only in `connection.json`, is used only when forwarding, and never reaches logs or `/health` |
 | Trae sign-in | Only the existing local session is read; no login, renewal, or modification |
 | Native libraries | Read-only scans; the package ships no Trae client files and no embedded keys |
-| Key material | Never stored, printed, or committed. The build cache holds only two library SHA-256 values |
+| Key material | Read at runtime. The build cache holds library fingerprints and the verification time |
 | Cloud writes | Only entries this plugin created or adopted; Trae's SQLite cache is never written |
 | Update check | Queries only GitHub Releases API (with ETag caching), and only notifies; it never installs |
 

@@ -31,7 +31,7 @@ export function resolveTraeLayout({ platform, home = os.homedir(), roaming, loca
     };
   }
   // Windows: the %APPDATA%/%LOCALAPPDATA% layout.
-  if (!local) throw new Error('trae_installation_unavailable');
+  if (!appOverride && !local) throw new Error('trae_installation_unavailable');
   const app = appOverride || path.join(local, 'Programs/Trae CN/resources/app');
   const userData = path.join(roaming || path.join(home, 'AppData/Roaming'), 'Trae CN');
   const modules = path.join(app, 'modules/ai-agent');
