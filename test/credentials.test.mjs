@@ -64,24 +64,37 @@ test('credential cache stays stable across syncs and regenerates for a profile c
 
 // A native-library fixture lays out the exact marker and hex run the scanner
 // expects, but none of these bytes are a real client build.
-const HEX = '0123456789abcdef';
 const keyHex = seed => seed.repeat(64).slice(0, 64).replace(/[^0-9a-f]/g, '0');
 const MATERIAL = {
   key: keyHex('a'),
   salt: 'fedcba9876543210abcd',
   aad: '0123456789',
 };
-function windowsLibraries(root) {
+const windowsHarnessMaterial = () => Buffer.from(MATERIAL.key + MATERIAL.salt + 'key too shortrandom too short');
+
+function windowsAadInstructions(aad = MATERIAL.aad, slot = 0x20) {
+  // mov word and dword zero, movabs and store, mov word, lea and block count.
+  return Buffer.concat([
+    Buffer.from([0x66, 0xc7, 0x44, 0x24, slot + 14, 0, 0, 0xc7, 0x44, 0x24, slot + 10, 0, 0, 0, 0, 0x48, 0xb8]),
+    Buffer.from(aad.slice(0, 8)),
+    Buffer.from([0x48, 0x89, 0x44, 0x24, slot, 0x66, 0xc7, 0x44, 0x24, slot + 8]),
+    Buffer.from(aad.slice(8)),
+    Buffer.from([0x48, 0x8d, 0x54, 0x24, slot, 0x41, 0xb8, 0x01, 0, 0, 0]),
+  ]);
+}
+
+function windowsLibraries(root, { harnessOnly = false } = {}) {
   const app = path.join(root, 'Programs/Trae CN/resources/app');
   const modules = path.join(app, 'modules/ai-agent');
   fs.mkdirSync(modules, { recursive: true });
-  const material = `${MATERIAL.key}${MATERIAL.salt}`;
-  fs.writeFileSync(path.join(modules, 'harness.dll'), material + 'key too shortrandom too short');
-  fs.writeFileSync(path.join(modules, 'ai_agent.dll'),
-    `${MATERIAL.key}${MATERIAL.aad}${MATERIAL.salt}apps\\icube_server_rs\\crates\\llm-client\\src\\crypto\\crypto.rs`);
-  const harness = createHash('sha256').update(fs.readFileSync(path.join(modules, 'harness.dll'))).digest('hex');
-  const legacy = createHash('sha256').update(fs.readFileSync(path.join(modules, 'ai_agent.dll'))).digest('hex');
-  return { app, modules, harness, legacy };
+  const data = harnessOnly ? Buffer.concat([windowsAadInstructions(), windowsHarnessMaterial()]) : windowsHarnessMaterial();
+  fs.writeFileSync(path.join(modules, 'harness.dll'), data);
+  if (!harnessOnly) {
+    fs.writeFileSync(path.join(modules, 'ai_agent.dll'),
+      `${MATERIAL.key}${MATERIAL.aad}${MATERIAL.salt}apps\\icube_server_rs\\crates\\llm-client\\src\\crypto\\crypto.rs`);
+  }
+  const digest = filename => createHash('sha256').update(fs.readFileSync(path.join(modules, filename))).digest('hex');
+  return { app, modules, harness: digest('harness.dll'), legacy: harnessOnly ? null : digest('ai_agent.dll') };
 }
 function writeProduct(app, product) {
   fs.writeFileSync(path.join(app, 'product.json'), JSON.stringify(product));
@@ -92,12 +105,13 @@ const derivedKey = () => {
   return { key, aad: Buffer.from(MATERIAL.aad) };
 };
 
-test('every released build is still pinned by its dual-library hash', () => {
+test('released builds pin the hashes of their credential libraries', () => {
   const source = fs.readFileSync(new URL('../trae-local-token.mjs', import.meta.url), 'utf8');
   const block = source.slice(source.indexOf('const VERIFIED_BUILDS'), source.indexOf('let cachedProfile'));
   for (const version of ['3.4.18', '3.4.20', '3.4.24', '3.4.25', '3.4.28', '3.4.20-darwin', '3.4.28-darwin']) {
     assert.match(block, new RegExp(`'${version.replaceAll('.', '\\.')}':\\s*\\{\\s*harness: '[a-f0-9]{64}',\\s*legacy: '[a-f0-9]{64}'`));
   }
+  assert.match(block, /'3\.4\.33':\s*\{\s*harness: '[a-f0-9]{64}',\s*legacy: null/);
 });
 
 test('a verified build still rejects tampered libraries', t => {
@@ -135,6 +149,8 @@ test('strict mode and non-trae-cn products refuse before reading codec material'
     [{ appVersion: '3.4.26', applicationName: 'trae-cn' }, true],
     [{ appVersion: '4.0.0', applicationName: 'trae-cn' }, false],
     [{ appVersion: '3.4.26', applicationName: 'code-oss' }, false],
+    [{ appVersion: '3.4.33', applicationName: 'trae' }, false],
+    [{ appVersion: '3.4.28', applicationName: 'trae' }, true],
     [{ appVersion: '3.4.26' }, true],
   ]) {
     writeProduct(app, product);
@@ -145,6 +161,98 @@ test('strict mode and non-trae-cn products refuse before reading codec material'
     fs.writeFileSync(file, JSON.stringify(product));
     assert.throws(() => readNativeCredentialProfile({ local }), /trae_credential_version_unsupported/);
   }
+});
+
+test('a future Windows harness-only build derives AAD across read boundaries', t => {
+  const local = tmp(t);
+  const { app, modules } = windowsLibraries(local, { harnessOnly: true });
+  writeProduct(app, { appVersion: '3.4.34', applicationName: 'trae-cn' });
+  const chunk = 1024 * 1024;
+  const code = windowsAadInstructions(MATERIAL.aad, 0x38);
+  const material = windowsHarnessMaterial();
+  const bytes = Buffer.concat([Buffer.alloc(chunk - 9), code,
+    Buffer.alloc(chunk + 18 - code.length - material.length), material]);
+  fs.writeFileSync(path.join(modules, 'harness.dll'), bytes);
+  // Another module can be present in the directory without affecting the profile.
+  fs.writeFileSync(path.join(modules, 'toolhost.dll'), 'unrelated fixture');
+  const parsed = readNativeCredentialProfile({ local });
+  const expected = derivedKey();
+  assert.equal(parsed.trust, 'evergreen');
+  assert.deepEqual(parsed.digests, { harness: createHash('sha256').update(bytes).digest('hex'), legacy: null });
+  assert.deepEqual(parsed.key, expected.key);
+  assert.deepEqual(parsed.aad, expected.aad);
+  assert.equal(decodeCredential(encodeCredential(LOCAL_TOKEN, expected), parsed), LOCAL_TOKEN);
+  assert.throws(() => readNativeCredentialProfile({ local, strict: true }), /trae_credential_version_unsupported/);
+});
+
+test('Windows fails closed for a malformed, missing, or ambiguous harness-only profile', t => {
+  const local = tmp(t);
+  const { app, modules } = windowsLibraries(local, { harnessOnly: true });
+  writeProduct(app, { appVersion: '3.4.34', applicationName: 'trae-cn' });
+  const file = path.join(modules, 'harness.dll');
+  const material = windowsHarnessMaterial(), code = windowsAadInstructions();
+  const wrongSlot = Buffer.from(code);
+  wrongSlot[4]++;
+  const invalidMaterial = Buffer.from(material);
+  invalidMaterial[0] |= 0x80;
+  for (const bytes of [
+    Buffer.concat([material, Buffer.from(MATERIAL.aad)]),
+    Buffer.concat([material, wrongSlot]),
+    Buffer.concat([material, windowsAadInstructions('not-digits')]),
+    Buffer.concat([material, code, code]),
+    Buffer.concat([material, material, code]),
+    Buffer.concat([invalidMaterial, code]),
+    code,
+  ]) {
+    fs.writeFileSync(file, bytes);
+    assert.throws(() => readNativeCredentialProfile({ local }), /trae_credential_profile_unknown/);
+  }
+  fs.unlinkSync(file);
+  assert.throws(() => readNativeCredentialProfile({ local }), /trae_credential_layout_unsupported/);
+});
+
+test('pinned Windows builds require their expected library layout and digest', t => {
+  const local = tmp(t);
+  const { app, modules } = windowsLibraries(local, { harnessOnly: true });
+  for (const version of ['3.4.28', '3.4.33']) {
+    writeProduct(app, { appVersion: version, applicationName: 'trae-cn' });
+    assert.throws(() => readNativeCredentialProfile({ local, strict: true }), /trae_credential_build_unsupported/);
+  }
+  const legacy = path.join(modules, 'ai_agent.dll');
+  fs.mkdirSync(legacy);
+  assert.throws(() => readNativeCredentialProfile({ local }), /trae_credential_layout_unsupported/);
+});
+
+test('the harness-only build cache requires independent proof and an exact layout match', async t => {
+  const local = tmp(t);
+  const { app, modules, harness } = windowsLibraries(local, { harnessOnly: true });
+  const cacheFile = path.join(local, 'verified-builds.json');
+  const version = '3.4.34';
+  writeProduct(app, { appVersion: version, applicationName: 'trae-cn' });
+  const profile = readNativeCredentialProfile({ local, cacheFile });
+  assert.throws(() => verifyCredentialProfileAgainstCatalog(profile, [], { cacheFile, allowEmpty: true }),
+    /trae_credential_empty_catalog_unverified/);
+  assert.throws(() => verifyCredentialProfileAgainstCatalog(profile, [{ ak: 'invalid' }], { cacheFile }),
+    /trae_credential_key_unverified/);
+  assert.equal(fs.existsSync(cacheFile), false);
+  const ak = encodeCredential(LOCAL_TOKEN, derivedKey());
+  assert.equal(verifyCredentialProfileAgainstCatalog(profile, [{ ak }], { cacheFile }).trust, 'cryptographically_verified');
+  const cache = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+  const entry = cache.builds['win32:3.4.34'];
+  assert.deepEqual(entry, { version, platform: 'win32', harness, legacy: null, verifiedAt: entry.verifiedAt });
+  assert.ok(Number.isFinite(Date.parse(entry.verifiedAt)));
+
+  const fresh = (await import('../trae-local-token.mjs?harness-only-cache')).readNativeCredentialProfile;
+  assert.equal(fresh({ local, cacheFile }).trust, 'cached');
+  // An old entry with a legacy checksum cannot vouch for the single DLL.
+  entry.legacy = 'f'.repeat(64);
+  fs.writeFileSync(cacheFile, JSON.stringify(cache));
+  const next = (await import('../trae-local-token.mjs?harness-only-cache-new-process')).readNativeCredentialProfile;
+  assert.equal(next({ local, cacheFile }).trust, 'evergreen');
+  entry.legacy = null;
+  fs.writeFileSync(cacheFile, JSON.stringify(cache));
+  fs.appendFileSync(path.join(modules, 'harness.dll'), 'changed hash');
+  assert.equal(fresh({ local, cacheFile }).trust, 'evergreen');
 });
 
 test('an evergreen profile is proven by an existing ak, then cached without key material', t => {
@@ -298,4 +406,14 @@ test('the macOS harness must carry the legacy run near its marker', t => {
   // Present, but far outside the window a shifted run could occupy.
   fs.writeFileSync(path.join(modules, 'libharness.dylib'), `random too short${'x'.repeat(8192)}${material}`);
   assert.throws(() => readNativeCredentialProfile({ platform: 'darwin', home }), /trae_credential_profile_unknown/);
+});
+
+test('a macOS build without a legacy dylib reports an unsupported layout', t => {
+  const home = tmp(t);
+  const app = path.join(home, 'Applications/Trae CN.app/Contents/Resources/app');
+  const modules = path.join(app, 'modules/ai-agent');
+  fs.mkdirSync(modules, { recursive: true });
+  fs.writeFileSync(path.join(modules, 'libharness.dylib'), 'random too short');
+  writeProduct(app, { appVersion: '3.4.34', applicationName: 'trae-cn' });
+  assert.throws(() => readNativeCredentialProfile({ platform: 'darwin', home }), /trae_credential_layout_unsupported/);
 });

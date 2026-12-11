@@ -20,7 +20,7 @@ test('selects the verified channel for whitelisted Windows versions at any absol
   const { root, setVersion } = fixture(t);
   const app = path.join(root, 'Programs/Trae CN/resources/app');
   const win = { platform: 'win32', env: { LOCALAPPDATA: root }, queryRegistry: () => '' };
-  for (const version of ['3.4.18', '3.4.20', '3.4.24', '3.4.25', '3.4.28']) {
+  for (const version of ['3.4.18', '3.4.20', '3.4.24', '3.4.25', '3.4.28', '3.4.33']) {
     setVersion(app, { appVersion: version });
     assert.deepEqual(installation(win), { platform: 'win32', mode: 'native', trust: 'verified', app, version });
   }
@@ -41,7 +41,7 @@ test('Windows admits any 3.4.x build on the evergreen channel unless the strict 
   const { root, setVersion } = fixture(t);
   const app = path.join(root, 'Programs/Trae CN/resources/app');
   const win = { platform: 'win32', env: { LOCALAPPDATA: root }, queryRegistry: () => '' };
-  for (const version of ['3.4.26', '3.4.27', '3.4.29', '3.4.100']) {
+  for (const version of ['3.4.26', '3.4.27', '3.4.29', '3.4.34', '3.4.100']) {
     setVersion(app, { appVersion: version });
     assert.deepEqual(installation(win), { platform: 'win32', mode: 'native', trust: 'evergreen', app, version });
     assert.deepEqual(installation({ ...win, strictBuildGuard: true }),
@@ -67,8 +67,8 @@ test('a non trae-cn product or a missing version never reaches the native channe
   const win = { platform: 'win32', env: { LOCALAPPDATA: root }, queryRegistry: () => '' };
   setVersion(app, { appVersion: '3.4.26', applicationName: 'code-oss' });
   assert.deepEqual(installation(win), { platform: 'win32', mode: 'manual', app, version: '3.4.26' });
-  setVersion(app, { appVersion: '3.4.28', applicationName: 'code-oss' });
-  assert.deepEqual(installation(win), { platform: 'win32', mode: 'manual', app, version: '3.4.28' });
+  setVersion(app, { appVersion: '3.4.33', applicationName: 'trae' });
+  assert.deepEqual(installation(win), { platform: 'win32', mode: 'manual', app, version: '3.4.33' });
   setVersion(app, { appVersion: '3.4.26', applicationName: 'trae-cn' });
   assert.deepEqual(installation(win), { platform: 'win32', mode: 'native', trust: 'evergreen', app, version: '3.4.26' });
   for (const product of [{}, { appVersion: '' }, { appVersion: 3.426 }, { appVersion: null }]) {
@@ -101,6 +101,8 @@ test('finds a Windows install registered outside the standard path', t => {
   assert.deepEqual(discover('Inno Setup: App Path'), { platform: 'win32', mode: 'native', trust: 'verified', app: custom, version: '3.4.28' });
   setVersion(custom, { appVersion: '3.4.29' });
   assert.deepEqual(discover('InstallLocation'), { platform: 'win32', mode: 'native', trust: 'evergreen', app: custom, version: '3.4.29' });
+  setVersion(custom, { appVersion: '3.4.33', applicationName: 'trae-cn' });
+  assert.deepEqual(discover('InstallLocation'), { platform: 'win32', mode: 'native', trust: 'verified', app: custom, version: '3.4.33' });
   setVersion(custom, { appVersion: '4.1.0' });
   assert.deepEqual(discover('InstallLocation'), { platform: 'win32', mode: 'manual', app: custom, version: '4.1.0' });
 });
@@ -131,7 +133,10 @@ test('macOS requires a standard install for both the verified and evergreen chan
   assert.equal(layout.harness, path.join(app, 'modules/ai-agent/libharness.dylib'));
   assert.equal(layout.legacy, path.join(app, 'modules/ai-agent/libai_agent.dylib'));
 
-  for (const version of ['3.4.24', '3.4.25', '3.4.28']) {
+  setVersion(app, '3.4.28');
+  assert.deepEqual(installation({ ...mac, strictBuildGuard: true }),
+    { platform: 'darwin', mode: 'native', trust: 'verified', app, version: '3.4.28' });
+  for (const version of ['3.4.24', '3.4.25', '3.4.33']) {
     setVersion(app, version);
     assert.deepEqual(installation(mac), { platform: 'darwin', mode: 'native', trust: 'evergreen', app, version });
     assert.deepEqual(installation({ ...mac, strictBuildGuard: true }), { platform: 'darwin', mode: 'manual', app, version });
@@ -144,6 +149,16 @@ test('macOS requires a standard install for both the verified and evergreen chan
     setVersion(moved, version);
     assert.deepEqual(installation({ ...mac, env: { TRAE_APP: moved } }), { platform: 'darwin', mode: 'manual', app: moved, version });
   }
+});
+
+test('an explicit Windows app path can be used without a standard local directory', t => {
+  const { root } = fixture(t);
+  const app = path.join(root, 'Custom Trae CN/resources/app');
+  const layout = resolveTraeLayout({ platform: 'win32', app, home: root });
+  assert.equal(layout.app, app);
+  assert.equal(layout.harness, path.join(app, 'modules/ai-agent/harness.dll'));
+  assert.equal(layout.legacy, path.join(app, 'modules/ai-agent/ai_agent.dll'));
+  assert.throws(() => resolveTraeLayout({ platform: 'win32', home: root }), /trae_installation_unavailable/);
 });
 
 test('isEvergreenVersion accepts exactly the 3.4 patch series', () => {

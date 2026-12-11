@@ -554,12 +554,24 @@ test('a cold-start empty catalog is refused when allowUnverifiedEmptyCatalog is 
   assert.equal(fs.existsSync(f.paths.verifiedBuilds), false);
 });
 
-test('a verified profile writes models without needing an existing ak', async t => {
-  const f = credentialSetup(t, { profile: testProfile({ verified: true, trust: 'verified' }) });
+test('an unverified harness-only profile cannot start from an empty account catalog', async t => {
+  const profile = testProfile({ version: '3.4.34', digests: { harness: 'a'.repeat(64), legacy: null } });
+  const f = credentialSetup(t, { profile, sync: { allowUnverifiedEmptyCatalog: true } });
+  await assert.rejects(f.sync(), /trae_credential_empty_catalog_unverified/);
+  assert.equal(f.api.writes.length, 0);
+  assert.equal(fs.existsSync(f.paths.credential), false);
+  assert.equal(fs.existsSync(f.paths.verifiedBuilds), false);
+});
+
+test('a verified harness-only profile writes models without needing an existing ak', async t => {
+  const profile = testProfile({ version: '3.4.33', digests: { harness: 'a'.repeat(64), legacy: null },
+    verified: true, trust: 'verified' });
+  const f = credentialSetup(t, { profile });
   const result = await f.sync();
   assert.equal(result.state, 'synced');
   assert.equal(result.trust, 'verified');
   assert.equal(f.api.writes.length, 2);
+  assert.equal(f.api.entries.every(entry => decodeCredential(entry.ak, profile) === LOCAL_TOKEN), true);
 });
 
 test('the profile is resolved once per sync and reused for the empty SK envelope', async t => {
