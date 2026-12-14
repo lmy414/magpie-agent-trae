@@ -18,6 +18,7 @@ const AAD_STACK_INITIALIZER = new RegExp(
 // source file locates the material instead. Each marker sits beside the same
 // 94-character hex run (64 hex key + 10-digit AAD + 20 hex salt).
 const DARWIN_HARNESS_MARKER = Buffer.from('random too short');
+const DARWIN_HARNESS_ONLY_MARKER = Buffer.from('key too short');
 const DARWIN_LEGACY_MARKER = Buffer.from('ciphertext too short');
 // The distance between the harness marker and the material is not stable: Trae
 // 3.4.28 inserts 206 bytes of unrelated literals there, where earlier builds
@@ -25,6 +26,7 @@ const DARWIN_LEGACY_MARKER = Buffer.from('ciphertext too short');
 // its 94 bytes anchor the search; the harness copy only has to occur once
 // inside this window past the marker.
 const DARWIN_HARNESS_WINDOW = 4096;
+const DARWIN_HARNESS_ONLY_MATERIAL = /[0-9a-f]{64}[0-9]{10}[0-9a-f]{20}/g;
 const VERIFIED_BUILDS = {
   '3.4.18': {
     harness: '11b4c76ac34c31a93a5bf4992444e4c406cfd293dcefd89a73d11801841dcb48',
@@ -57,6 +59,10 @@ const VERIFIED_BUILDS = {
   '3.4.28-darwin': {
     harness: '5e8ee7ccac4d1eed73d5169fb1c645054b21c3fd2fc97c74e0d87ce3ad596295',
     legacy: '9741c8d1291abd8d141dd349969bdc40f2935e2fab2dcafc539b90d85310d035',
+  },
+  '3.4.32-darwin': {
+    harness: 'cde5d8235a9e06cac7701fc3237b20c05c7c47ab52d53a63dc90642541554b34',
+    legacy: null,
   },
 };
 let cachedProfile;
@@ -132,6 +138,45 @@ function inspectDarwinHarness(file, marker, material) {
 }
 
 /**
+ * inspectDarwinHarnessOnly hashes a harness dylib and locates the single
+ * 94-character credential run between the two panic markers. Trae CN 3.4.32
+ * no longer ships the legacy macOS dylib, but its harness still carries the
+ * complete run; matching both markers keeps nearby string tables from being
+ * mistaken for the credential material.
+ */
+function inspectDarwinHarnessOnly(file) {
+  const fd = fs.openSync(file, 'r'), hash = createHash('sha256');
+  const chunk = Buffer.alloc(1024 * 1024), hits = new Map();
+  const keep = DARWIN_HARNESS_ONLY_MARKER.length + DARWIN_HARNESS_WINDOW + 128;
+  let tail = Buffer.alloc(0), seen = 0;
+  try {
+    let count;
+    while ((count = fs.readSync(fd, chunk, 0, chunk.length, null)) > 0) {
+      const current = chunk.subarray(0, count); hash.update(current);
+      const window = Buffer.concat([tail, current]), windowStart = seen - tail.length;
+      seen += count;
+      let at = -1;
+      while ((at = window.indexOf(DARWIN_HARNESS_MARKER, at + 1)) >= 0) {
+        const start = at + DARWIN_HARNESS_MARKER.length;
+        if (start > seen) continue;
+        const end = window.indexOf(DARWIN_HARNESS_ONLY_MARKER, start);
+        if (end < 0 || end - start > DARWIN_HARNESS_WINDOW) continue;
+        const region = window.toString('latin1', start, end);
+        const pattern = new RegExp(DARWIN_HARNESS_ONLY_MATERIAL.source, DARWIN_HARNESS_ONLY_MATERIAL.flags);
+        for (const match of region.matchAll(pattern)) {
+          const absolute = windowStart + start + match.index;
+          if (absolute + match[0].length > seen) continue;
+          hits.set(absolute, match[0]);
+        }
+      }
+      tail = Buffer.from(window.subarray(-keep));
+    }
+  } finally { fs.closeSync(fd); }
+  if (hits.size !== 1) throw new Error('trae_credential_profile_unknown');
+  return { prefix: Buffer.from(hits.values().next().value), digest: hash.digest('hex') };
+}
+
+/**
  * Derive the AES-256-GCM key and AAD from the common material layout:
  * [64 hex key][10-digit AAD][20 hex salt], and the key's first 8 bytes are
  * XORed with the salt's first 8 bytes to give the key actually in use.
@@ -181,7 +226,8 @@ function credentialRoundTrips(profile) {
  *   checks select a candidate for catalog verification.
  *
  * Windows reads the AAD from the legacy DLL when present, or from the
- * instruction operands in harness.dll. macOS still requires both dylibs.
+ * instruction operands in harness.dll. macOS reads the legacy dylib when
+ * present, or the two-marker run in the harness dylib on newer builds.
  * The in-process cache keys on file metadata; the optional disk cache holds
  * build fingerprints only.
  */
@@ -204,7 +250,10 @@ export function readNativeCredentialProfile({ local = process.env.LOCALAPPDATA, 
   if (build && Boolean(legacyStat) !== (build.legacy !== null)) {
     throw new Error('trae_credential_build_unsupported');
   }
-  if (layout.platform === 'darwin' && !legacyStat) throw new Error('trae_credential_layout_unsupported');
+  const harnessOnly = layout.platform === 'darwin' && !legacyStat;
+  if (harnessOnly && (!build || build.legacy !== null) && !isEvergreenVersion(version)) {
+    throw new Error('trae_credential_version_unsupported');
+  }
   const identity = JSON.stringify([key, strict, cacheFile, layout.harness, harnessStat.size, harnessStat.mtimeMs,
     layout.legacy, legacyStat?.size, legacyStat?.mtimeMs]);
   if (cachedProfile?.identity === identity) return cachedProfile;
@@ -212,16 +261,20 @@ export function readNativeCredentialProfile({ local = process.env.LOCALAPPDATA, 
   const legacy = legacyStat
     ? inspect(layout.legacy, darwin ? DARWIN_LEGACY_MARKER : SOURCE_MARKER, { before: 94 })
     : null;
-  const harness = darwin
-    ? inspectDarwinHarness(layout.harness, DARWIN_HARNESS_MARKER, legacy.prefix)
-    : inspect(layout.harness, HARNESS_MARKER, { before: 84, inlineAAD: !legacy });
+  const harness = harnessOnly
+    ? inspectDarwinHarnessOnly(layout.harness)
+    : darwin
+      ? inspectDarwinHarness(layout.harness, DARWIN_HARNESS_MARKER, legacy.prefix)
+      : inspect(layout.harness, HARNESS_MARKER, { before: 84, inlineAAD: !legacy });
   const digests = { harness: harness.digest, legacy: legacy?.digest ?? null };
   if (build && (digests.harness !== build.harness || digests.legacy !== build.legacy)) {
     throw new Error('trae_credential_build_unsupported');
   }
   const harnessText = harness.prefix.toString('latin1');
-  const material = legacy
-    ? legacy.prefix.toString('latin1')
+  const material = harnessOnly
+    ? harness.prefix.toString('latin1')
+    : legacy
+      ? legacy.prefix.toString('latin1')
     : harnessText.slice(0, 64) + harness.aad + harnessText.slice(64);
   if (legacy && !darwin && material.slice(0, 64) + material.slice(74) !== harnessText) {
     throw new Error('trae_credential_profile_unknown');
@@ -256,7 +309,8 @@ export function recordVerifiedBuild(cacheFile, profile) {
   const { version, platform, digests } = profile;
   if (typeof version !== 'string' || typeof platform !== 'string' ||
       !/^[a-f0-9]{64}$/.test(digests?.harness || '') ||
-      (!(platform === 'win32' && digests.legacy === null) && !/^[a-f0-9]{64}$/.test(digests.legacy || ''))) return null;
+      (!((platform === 'win32' || platform === 'darwin') && digests.legacy === null) &&
+        !/^[a-f0-9]{64}$/.test(digests.legacy || ''))) return null;
   const current = verifiedBuildsFile(cacheFile);
   const builds = current ? { ...current.builds } : {};
   const entry = { version, platform, harness: digests.harness, legacy: digests.legacy, verifiedAt: new Date().toISOString() };

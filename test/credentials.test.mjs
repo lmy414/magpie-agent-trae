@@ -111,7 +111,9 @@ test('released builds pin the hashes of their credential libraries', () => {
   for (const version of ['3.4.18', '3.4.20', '3.4.24', '3.4.25', '3.4.28', '3.4.20-darwin', '3.4.28-darwin']) {
     assert.match(block, new RegExp(`'${version.replaceAll('.', '\\.')}':\\s*\\{\\s*harness: '[a-f0-9]{64}',\\s*legacy: '[a-f0-9]{64}'`));
   }
-  assert.match(block, /'3\.4\.33':\s*\{\s*harness: '[a-f0-9]{64}',\s*legacy: null/);
+  for (const version of ['3.4.33', '3.4.32-darwin']) {
+    assert.match(block, new RegExp(`'${version.replaceAll('.', '\\.')}':\\s*\\{\\s*harness: '[a-f0-9]{64}',\\s*legacy: null`));
+  }
 });
 
 test('a verified build still rejects tampered libraries', t => {
@@ -408,12 +410,53 @@ test('the macOS harness must carry the legacy run near its marker', t => {
   assert.throws(() => readNativeCredentialProfile({ platform: 'darwin', home }), /trae_credential_profile_unknown/);
 });
 
-test('a macOS build without a legacy dylib reports an unsupported layout', t => {
+test('a macOS harness-only build derives the credential run between both markers', t => {
+  const home = tmp(t, 'trae-darwin-harness-only-');
+  const app = path.join(home, 'Applications/Trae CN.app/Contents/Resources/app');
+  const modules = path.join(app, 'modules/ai-agent');
+  fs.mkdirSync(modules, { recursive: true });
+  const material = `${MATERIAL.key}${MATERIAL.aad}${MATERIAL.salt}`;
+  assert.equal(material.length, 94);
+  const harness = Buffer.from(`random too short${'FIXTURE0'}${material}key too short`);
+  fs.writeFileSync(path.join(modules, 'libharness.dylib'), harness);
+  writeProduct(app, { appVersion: '3.4.34', applicationName: 'trae-cn' });
+  const profile = readNativeCredentialProfile({ platform: 'darwin', home });
+  const expected = derivedKey();
+  assert.equal(profile.platform, 'darwin');
+  assert.equal(profile.trust, 'evergreen');
+  assert.deepEqual(profile.digests, { harness: createHash('sha256').update(harness).digest('hex'), legacy: null });
+  assert.deepEqual(profile.key, expected.key);
+  assert.deepEqual(profile.aad, expected.aad);
+  assert.equal(decodeCredential(encodeCredential(LOCAL_TOKEN, profile), profile), LOCAL_TOKEN);
+  assert.throws(() => readNativeCredentialProfile({ platform: 'darwin', home, strict: true }), /trae_credential_version_unsupported/);
+
+  const chunk = 1024 * 1024;
+  const bytes = Buffer.concat([Buffer.alloc(chunk - 9), harness]);
+  fs.writeFileSync(path.join(modules, 'libharness.dylib'), bytes);
+  const acrossBoundaries = readNativeCredentialProfile({ platform: 'darwin', home });
+  assert.deepEqual(acrossBoundaries.key, expected.key);
+  assert.deepEqual(acrossBoundaries.aad, expected.aad);
+});
+
+test('a macOS harness-only build fails closed for malformed material', t => {
   const home = tmp(t);
   const app = path.join(home, 'Applications/Trae CN.app/Contents/Resources/app');
   const modules = path.join(app, 'modules/ai-agent');
   fs.mkdirSync(modules, { recursive: true });
-  fs.writeFileSync(path.join(modules, 'libharness.dylib'), 'random too short');
+  const file = path.join(modules, 'libharness.dylib');
   writeProduct(app, { appVersion: '3.4.34', applicationName: 'trae-cn' });
+  const material = `${MATERIAL.key}${MATERIAL.aad}${MATERIAL.salt}`;
+  const cases = [
+    `${material}key too short`,
+    `random too short${material}`,
+    `random too short${'FIXTURE0'}key too short`,
+    `random too short${material}${'FIXTURE0'}${material}key too short`,
+    `random too short${'x'.repeat(8192)}${material}key too short`,
+  ];
+  for (const bytes of cases) {
+    fs.writeFileSync(file, bytes);
+    assert.throws(() => readNativeCredentialProfile({ platform: 'darwin', home }), /trae_credential_profile_unknown/);
+  }
+  fs.unlinkSync(file);
   assert.throws(() => readNativeCredentialProfile({ platform: 'darwin', home }), /trae_credential_layout_unsupported/);
 });
