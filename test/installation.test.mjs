@@ -133,9 +133,12 @@ test('macOS requires a standard install for both the verified and evergreen chan
   assert.equal(layout.harness, path.join(app, 'modules/ai-agent/libharness.dylib'));
   assert.equal(layout.legacy, path.join(app, 'modules/ai-agent/libai_agent.dylib'));
 
-  setVersion(app, '3.4.28');
-  assert.deepEqual(installation({ ...mac, strictBuildGuard: true }),
-    { platform: 'darwin', mode: 'native', trust: 'verified', app, version: '3.4.28' });
+  for (const version of ['3.4.28', '3.4.32']) {
+    setVersion(app, version);
+    const expected = { platform: 'darwin', mode: 'native', trust: 'verified', app, version };
+    assert.deepEqual(installation({ ...mac, strictBuildGuard: true }), expected);
+    assert.deepEqual(installation(mac), expected);
+  }
   for (const version of ['3.4.24', '3.4.25', '3.4.33']) {
     setVersion(app, version);
     assert.deepEqual(installation(mac), { platform: 'darwin', mode: 'native', trust: 'evergreen', app, version });
@@ -145,7 +148,7 @@ test('macOS requires a standard install for both the verified and evergreen chan
   assert.deepEqual(installation(mac), { platform: 'darwin', mode: 'manual', app, version: '4.0.0' });
 
   const moved = path.join(home, 'Moved/Trae CN.app/Contents/Resources/app');
-  for (const version of ['3.4.20', '3.4.26']) {
+  for (const version of ['3.4.20', '3.4.26', '3.4.32']) {
     setVersion(moved, version);
     assert.deepEqual(installation({ ...mac, env: { TRAE_APP: moved } }), { platform: 'darwin', mode: 'manual', app: moved, version });
   }
