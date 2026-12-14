@@ -4,7 +4,7 @@ import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 
 const WINDOWS_VERSIONS = ['3.4.18', '3.4.20', '3.4.24', '3.4.25', '3.4.28', '3.4.33'];
-const MAC_VERSIONS = ['3.4.20', '3.4.28'];
+const MAC_VERSIONS = ['3.4.20', '3.4.28', '3.4.32'];
 
 function regOutput(args) {
   try {

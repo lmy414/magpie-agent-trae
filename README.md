@@ -36,7 +36,9 @@
 
 ## 兼容性与双通道验证
 
-插件以只读方式扫描 Trae CN 的原生库，再用 AES-256-GCM 编码本地桥接令牌和空 SK。Windows 3.4.33 从 `harness.dll` 读取全部参数。旧版 Windows 还使用 `ai_agent.dll`，macOS 使用 `libharness.dylib` 和 `libai_agent.dylib`。编码参数仅在运行时读取。
+插件以只读方式扫描 Trae CN 的原生库，再用 AES-256-GCM 编码本地桥接令牌和空 SK。Windows 3.4.33 从 `harness.dll` 读取全部参数。旧版 Windows 还使用 `ai_agent.dll`。编码参数仅在运行时读取。
+
+macOS 版 Trae CN 3.4.32 只需 `libharness.dylib`。旧版随附 `libai_agent.dylib` 时，插件会同时检查两个库。
 
 凭据验证分两条通道，二者都会在写入云端之前完成。
 
@@ -57,12 +59,13 @@
 | Windows 3.4.33 | 2.3.116726 | 已核验单 DLL SHA-256、原生编码结果、本地凭据解密及账户目录只读查询 |
 | macOS 3.4.20 | — | 审阅者验证模型新增和移除，确认客户端文件未改动，应用代码签名仍有效 |
 | macOS 3.4.28 | — | 已核验双 dylib SHA-256、凭据派生、4 个现有模型目录回读及一次对话请求 |
+| macOS 3.4.32 | — | 按 `libharness.dylib` 的 SHA-256 核验构建。自动化测试覆盖单库解析和严格模式下的安装识别 |
 
 macOS 只对标准安装启用原生同步，即 `/Applications/Trae CN.app` 或 `~/Applications/Trae CN.app`。其他位置的 macOS 安装走手动接入。
 
 ### 通道 2 的三步确认
 
-1. 检查库中的结构。双库布局要求两个库的参数互相印证。Windows 单库布局要求 `harness.dll` 同时包含密钥材料和唯一可识别的 AAD 指令序列。
+1. 检查库中的结构。双库布局要求两个库的参数互相印证。Windows 单库布局要求 `harness.dll` 同时包含密钥材料和唯一可识别的 AAD 指令序列。macOS 单库布局要求 `libharness.dylib` 中的两个标记之间只有一组符合格式的参数。
 2. 对账户目录已有的 `ak` 做认证解密。一条通过即可验证当前构建的参数。
 3. 新增模型后读回目录，确认保存的 `ak` 可解为本地桥接令牌。
 

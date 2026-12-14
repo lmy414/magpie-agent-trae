@@ -36,7 +36,9 @@ Image support, tool calls, and reasoning depend on the upstream model. Upstream 
 
 ## Compatibility and Dual-Channel Verification
 
-The plugin scans the installed Trae CN libraries read-only and encodes the local bridge token and empty SK with AES-256-GCM. Windows 3.4.33 provides all encoding parameters in `harness.dll`. Older Windows builds also use `ai_agent.dll`, and macOS uses `libharness.dylib` and `libai_agent.dylib`. The plugin reads the encoding parameters at runtime.
+The plugin scans the installed Trae CN libraries read-only and encodes the local bridge token and empty SK with AES-256-GCM. Windows 3.4.33 provides all encoding parameters in `harness.dll`. Older Windows builds also use `ai_agent.dll`. The plugin reads the encoding parameters at runtime.
+
+Trae CN 3.4.32 on macOS requires only `libharness.dylib`. On older builds that include `libai_agent.dylib`, the plugin checks both libraries.
 
 Credential verification has two channels. Both finish before anything is written to the cloud.
 
@@ -57,12 +59,13 @@ Credential verification has two channels. Both finish before anything is written
 | Windows 3.4.33 | 2.3.116726 | Harness SHA-256, agreement with the native encoder, local credential decryption, and a read-only account catalog query verified |
 | macOS 3.4.20 | — | A reviewer verified model addition and removal, confirmed unchanged client files, and checked the app code signature |
 | macOS 3.4.28 | — | Both dylib SHA-256 hashes, credential derivation, catalog readback for four models, and one chat request verified |
+| macOS 3.4.32 | — | The plugin checks the SHA-256 hash of `libharness.dylib`. Automated tests cover single-library parsing and install detection in strict mode |
 
 macOS native sync requires a standard install at `/Applications/Trae CN.app` or `~/Applications/Trae CN.app`. Use manual setup for other macOS locations.
 
 ### The three checks on channel 2
 
-1. Check the library structure. In a dual-library layout, the two libraries must agree on the encoding parameters. A Windows harness-only layout requires a recognizable key block and a unique AAD instruction sequence in `harness.dll`.
+1. Check the library structure. In a dual-library layout, the two libraries must agree on the encoding parameters. A Windows harness-only layout requires a recognizable key block and a unique AAD instruction sequence in `harness.dll`. On macOS, a harness-only build must have exactly one matching set of parameters between the two markers in `libharness.dylib`.
 2. Authenticate an existing `ak` from the account catalog. One successful decryption verifies the build's encoding parameters.
 3. After creating a model, read the catalog back and check that the stored `ak` decrypts to the local bridge token.
 
@@ -268,7 +271,7 @@ npm run acceptance    # requires a local Magpie and its Bun host
 npm pack --dry-run    # inspect the package contents
 ```
 
-`npm test` covers credential channels, dual-library scanning and hash verification, the circuit breaker, cold start, the sync journal, rollback, bridge authentication, and update checks. `npm run acceptance` uses a temporary home and local test servers to check Agent registration, catalog changes, forwarding, and Library restoration without calling real model accounts.
+`npm test` covers credential channels, single- and dual-library scanning and hash verification, the circuit breaker, cold start, the sync journal, rollback, bridge authentication, and update checks. `npm run acceptance` uses a temporary home and local test servers to check Agent registration, catalog changes, forwarding, and Library restoration without calling real model accounts.
 
 ### Known issue
 
