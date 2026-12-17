@@ -289,6 +289,12 @@ export function startModelSync(options = {}) {
     const paths = options.paths || syncPaths();
     let content;
     try { content = fs.readFileSync(paths.control, 'utf8'); } catch { content = ''; }
+    // A short-lived Magpie CLI host can race the resident process for the
+    // port. Only its owner may publish models. Withdrawal still works offline.
+    if (options.bridgeListening && !options.bridgeListening()) {
+      checked = 0;
+      try { if (JSON.parse(content).gatewayKey) return; } catch { /* Let syncModels report malformed files. */ }
+    }
     if (content === previous && Date.now() - checked < 60000) return;
     checked = Date.now();
     busy = syncModels(options).then(() => { last = ''; previous = content; }).catch(e => {

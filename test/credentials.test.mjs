@@ -111,7 +111,7 @@ test('released builds pin the hashes of their credential libraries', () => {
   for (const version of ['3.4.18', '3.4.20', '3.4.24', '3.4.25', '3.4.28', '3.4.20-darwin', '3.4.28-darwin']) {
     assert.match(block, new RegExp(`'${version.replaceAll('.', '\\.')}':\\s*\\{\\s*harness: '[a-f0-9]{64}',\\s*legacy: '[a-f0-9]{64}'`));
   }
-  for (const version of ['3.4.33', '3.4.32-darwin']) {
+  for (const version of ['3.4.33', '3.4.37', '3.4.38', '3.4.32-darwin']) {
     assert.match(block, new RegExp(`'${version.replaceAll('.', '\\.')}':\\s*\\{\\s*harness: '[a-f0-9]{64}',\\s*legacy: null`));
   }
 });
@@ -216,7 +216,7 @@ test('Windows fails closed for a malformed, missing, or ambiguous harness-only p
 test('pinned Windows builds require their expected library layout and digest', t => {
   const local = tmp(t);
   const { app, modules } = windowsLibraries(local, { harnessOnly: true });
-  for (const version of ['3.4.28', '3.4.33']) {
+  for (const version of ['3.4.28', '3.4.33', '3.4.37', '3.4.38']) {
     writeProduct(app, { appVersion: version, applicationName: 'trae-cn' });
     assert.throws(() => readNativeCredentialProfile({ local, strict: true }), /trae_credential_build_unsupported/);
   }

@@ -54,6 +54,23 @@ function setup(t) {
   return { root, paths, write, api, sync, state: () => JSON.parse(fs.readFileSync(paths.state, 'utf8')) };
 }
 
+test('a host without the bridge port can withdraw but cannot publish models', async t => {
+  const f = setup(t);
+  const tick = async () => {
+    const sync = startModelSync({ paths: f.paths, apiFactory: () => f.api,
+      credentialFactory: () => fixtureAK, bridgeListening: () => false });
+    await sync.ready;
+    await sync.stop();
+  };
+  await tick();
+  assert.equal(f.api.writes.length, 0);
+  await f.sync();
+  assert.equal(f.api.entries.length, 2);
+  fs.unlinkSync(f.paths.control);
+  await tick();
+  assert.equal(f.api.entries.length, 0);
+});
+
 test('one connection provisions all models in Trae, with capability metadata', async t => {
   const f = setup(t);
   const result = await f.sync();

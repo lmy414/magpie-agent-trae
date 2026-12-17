@@ -42,9 +42,15 @@ if (command === 'setup') {
   }
 } else if (command === 'status' || command === 'models') {
   try {
-    const response = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(2000) });
-    const status = await response.json();
-    if (!response.ok || status.name !== 'magpie-trae') throw new Error();
+    const response = await fetch(`http://127.0.0.1:${port}/health`, { redirect: 'error', signal: AbortSignal.timeout(2000) });
+    const status = await response.json().catch(() => null);
+    if (!response.ok || status?.name !== 'magpie-trae') throw new Error('bridge_port_in_use');
     console.log(JSON.stringify(command === 'models' ? status.models : status, null, 2));
-  } catch { console.error('Trae bridge is not answering. Keep Magpie running and enable this plugin.'); process.exitCode = 1; }
+  } catch (error) {
+    const address = `127.0.0.1:${port}`;
+    if (error.message === 'bridge_port_in_use') console.error(`bridge_port_in_use: ${address} is answering but is not the Trae bridge. Check the configured port.`);
+    else if (error.cause?.code === 'ECONNREFUSED') console.error(`bridge_connection_refused: ${address} (Cronet -102). Restart Magpie with the plugin enabled, or run magpie-trae serve while the Magpie gateway is running.`);
+    else console.error(`Trae bridge at ${address} is not answering. Keep Magpie running and enable this plugin.`);
+    process.exitCode = 1;
+  }
 } else { console.error('Usage: magpie-trae status|models|setup|update|serve|restore-client'); process.exitCode = 1; }

@@ -52,6 +52,14 @@ const VERIFIED_BUILDS = {
     harness: 'f3e109c2ac1236454c61aa994667cba8fbd6367982938acec7efb24c5e75c703',
     legacy: null,
   },
+  '3.4.37': {
+    harness: 'a55f5f381563ca8696d047f7f0334716aeab2e623b325c2646e73bc17c7cff65',
+    legacy: null,
+  },
+  '3.4.38': {
+    harness: 'bc6d4f8eaf8f84d7ddd20d151ce56aa7c696657396108381184d79727d82ab97',
+    legacy: null,
+  },
   '3.4.20-darwin': {
     harness: '5fb006899278fc9541f1df966762372b413d5b799dab55cdb0dd89e535bfdb37',
     legacy: 'e819bda4c750dd4d42127ba853e8a2902f18159a876ce67daaab8c8834abbb67',
