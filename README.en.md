@@ -36,7 +36,7 @@ Image support, tool calls, and reasoning depend on the upstream model. Upstream 
 
 ## Compatibility and Dual-Channel Verification
 
-The plugin scans the installed Trae CN libraries read-only and encodes the local bridge token and empty SK with AES-256-GCM. Windows 3.4.33 provides all encoding parameters in `harness.dll`. Older Windows builds also use `ai_agent.dll`. The plugin reads the encoding parameters at runtime.
+The plugin scans the installed Trae CN libraries read-only and encodes the local bridge token and empty SK with AES-256-GCM. Windows 3.4.33, 3.4.37 and 3.4.38 provide all encoding parameters in `harness.dll`. Older Windows builds also use `ai_agent.dll`. The plugin reads the encoding parameters at runtime.
 
 Trae CN 3.4.32 on macOS requires only `libharness.dylib`. On older builds that include `libai_agent.dylib`, the plugin checks both libraries.
 
@@ -57,6 +57,8 @@ Credential verification has two channels. Both finish before anything is written
 | Windows 3.4.25 | 2.3.108162 | Background sync and account catalog readback verified for four existing models |
 | Windows 3.4.28 | 2.3.110868 | Both DLL SHA-256 hashes, local session reading, catalog readback for four models, and `ak` decryption verified |
 | Windows 3.4.33 | 2.3.116726 | Harness SHA-256, agreement with the native encoder, local credential decryption, and a read-only account catalog query verified |
+| Windows 3.4.37 | 2.3.118797 | Verified harness SHA-256, empty catalog check, model picker and DeepSeek chat retry after listener recovery |
+| Windows 3.4.38 | 2.3.119685 | Verified harness SHA-256, account catalog and streaming DeepSeek chat |
 | macOS 3.4.20 | — | A reviewer verified model addition and removal, confirmed unchanged client files, and checked the app code signature |
 | macOS 3.4.28 | — | Both dylib SHA-256 hashes, credential derivation, catalog readback for four models, and one chat request verified |
 | macOS 3.4.32 | — | The plugin checks the SHA-256 hash of `libharness.dylib`. Automated tests cover single-library parsing and install detection in strict mode |
@@ -91,7 +93,7 @@ When `applicationName` exists and is not `trae-cn`, the client is treated as a n
 Install and sign in to Trae CN, configure a working model in Magpie, then install the plugin from GitHub Releases:
 
 ```sh
-magpie plugin add "github:lmy414/magpie-agent-trae#v0.4.5"
+magpie plugin add "github:lmy414/magpie-agent-trae#v0.4.6"
 ```
 
 ### Version check and manual upgrade
@@ -109,9 +111,9 @@ Set `MAGPIE_TRAE_NO_UPDATE_CHECK=1` or the `"updateCheck": false` plugin option 
 
 | Method | Command | Use |
 | --- | --- | --- |
-| GitHub Release | `magpie plugin add "github:lmy414/magpie-agent-trae#v0.4.5"` | Default; installs a published release tag |
+| GitHub Release | `magpie plugin add "github:lmy414/magpie-agent-trae#v0.4.6"` | Default; installs a published release tag |
 | Track main | `magpie plugin add "github:lmy414/magpie-agent-trae"` | Follows the `main` branch; works with `magpie plugin update` |
-| Offline | Download `magpie-agent-trae-0.4.5.tgz`, verify its SHA-256, extract it, then run `magpie plugin add .` from the `package` directory | No network access |
+| Offline | Download `magpie-agent-trae-0.4.6.tgz`, verify its SHA-256, extract it, then run `magpie plugin add .` from the `package` directory | No network access |
 
 The release page carries the `.tgz` and `SHA256SUMS.txt`: [Releases](https://github.com/lmy414/magpie-agent-trae/releases)
 
@@ -207,6 +209,12 @@ Default options in `package.json`:
 ## Diagnostics and State Files
 
 Run `magpie-trae status` for bridge and sync state, and `magpie-trae models` for the model list. `~` is the current user's home directory, `%USERPROFILE%` on Windows.
+
+For error `4028`, expand the details in Trae. `sync.state: synced` only confirms catalog sync. Compare `received` and `lastInbound` at `http://127.0.0.1:3498/health` before and after sending a message.
+
+- `-102` means connection refused. Check that Magpie is running and the ports match. A running plugin retries after an unexpected listener close. Restart Magpie if `status` still reports `bridge_connection_refused`. Check for a conflicting service if it reports `bridge_port_in_use`.
+- If `received` did not increase, check reachability from Trae. In a remote environment, `127.0.0.1` points to that environment.
+- For a new `401 local_auth_invalid`, reselect a synced model. For manual setup use the bridge marker from `magpie-trae setup`. Keep the Magpie gateway key out of Trae.
 
 | File | Location | Contents |
 | --- | --- | --- |

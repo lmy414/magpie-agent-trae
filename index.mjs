@@ -17,13 +17,12 @@ export default async function TraeLocalBridge(_input, options = {}) {
     const client = options.skipNativeSync ? null : installation({ strictBuildGuard });
     const nativeSync = client?.mode === 'native';
     const host = startHost({ port, nativeSync });
-    const sync = nativeSync
-      ? startModelSync({ port, app: client.app, strictBuildGuard, allowUnverifiedEmptyCatalog, paths })
-      : null;
     const updater = startUpdateChecker({ enabled: options.updateCheck !== false && !options.skipNativeSync &&
       process.env.MAGPIE_TRAE_NO_UPDATE_CHECK !== '1', statusFile: paths.updateStatus });
-    globalThis[instance] = { host, sync, updater, client };
+    const runtime = globalThis[instance] = { host, sync: null, updater, client };
     await host.ready;
+    if (nativeSync) runtime.sync = startModelSync({ port, app: client.app, strictBuildGuard,
+      allowUnverifiedEmptyCatalog, paths, bridgeListening: host.listening });
     if (nativeSync) process.once('exit', () => {
       const script = fileURLToPath(new URL('./restore.mjs', import.meta.url));
       const worker = spawn(process.execPath, [script, String(port), client.app],

@@ -217,12 +217,32 @@ test('a resident host retries when a short-lived CLI host holds the port', async
   const port = blocker.address().port;
   const host = startHost({ file: f.file, port, retryMs: 20 }); await host.ready;
   t.after(() => host.stop());
+  assert.equal(host.listening(), false);
   await new Promise(r => blocker.close(r));
   let status;
   for (let i = 0; i < 30; i++) {
     try { status = await (await fetch(`http://127.0.0.1:${port}/health`)).json(); break; } catch { await delay(20); }
   }
   assert.equal(status?.name, 'magpie-trae');
+  assert.equal(host.listening(), true);
+});
+
+test('a resident host rebinds after its listener closes unexpectedly', async t => {
+  const f = await fixture(t);
+  const reserve = http.createServer().listen(0, '127.0.0.1');
+  await once(reserve, 'listening');
+  const address = reserve.address();
+  await new Promise(resolve => reserve.close(resolve));
+  const listener = t.mock.method(http.Server.prototype, 'listen');
+  const host = startHost({ file: f.file, port: address.port, retryMs: 10 });
+  t.after(() => host.stop());
+  await host.ready;
+  const server = listener.mock.calls.at(-1).this;
+  assert.equal(server.address().port, address.port);
+  await new Promise(resolve => server.close(resolve));
+  for (let i = 0; i < 50 && !host.listening(); i++) await delay(20);
+  const response = await fetch(`http://127.0.0.1:${address.port}/health`);
+  assert.equal((await response.json()).name, 'magpie-trae');
 });
 
 test('health reports the sync trust channel and the notify-only update status', async t => {

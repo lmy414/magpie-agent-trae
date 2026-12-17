@@ -73,11 +73,15 @@ export function createBridge({ file = connectionPath(), port = DEFAULT_PORT, max
   let received = 0, lastInbound = null;
   const inFlight = new Set();
   const server = http.createServer(async (req, res) => {
+    let inbound;
     if (req.url !== '/health') {
       received++;
-      const inbound = { time: new Date().toISOString(), method: req.method, route: req.url?.split('?')[0], status: null };
+      inbound = { time: new Date().toISOString(), method: req.method, route: req.url?.split('?')[0], status: null };
       lastInbound = inbound;
-      res.once('finish', () => { inbound.status = res.statusCode; });
+      // Bun may close the streaming response without a Node 'finish' event.
+      const recordStatus = () => { if (res.headersSent) inbound.status = res.statusCode; };
+      res.once('finish', recordStatus);
+      res.once('close', recordStatus);
     }
     // Trae supplies forwarding headers. It is a local client of this bridge;
     // build a fresh request to Magpie rather than passing its cloud headers on.
@@ -148,6 +152,7 @@ export function createBridge({ file = connectionPath(), port = DEFAULT_PORT, max
     let reported = false;
     const report = status => {
       if (reported) return; reported = true;
+      inbound.status = status;
       lastRequest = { time: new Date().toISOString(), model: body.model, status,
         stream: !!body.stream, sessionHeader: sessionHeader ?? null,
         tools: Array.isArray(body.tools) ? body.tools.length : 0,
@@ -198,18 +203,25 @@ export function startHost(options = {}) {
   const port = options.port ?? DEFAULT_PORT;
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid Trae bridge port.');
   let bridge, retry, stopped = false, warned = false;
+  const scheduleRetry = () => {
+    if (stopped || retry) return;
+    retry = setTimeout(() => { retry = null; void attempt(); }, options.retryMs ?? 2000);
+    retry.unref();
+  };
   const attempt = async () => {
     if (stopped) return;
     bridge = createBridge({ ...options, port });
     try {
       await bridge.listen();
       if (stopped) { await bridge.close(); return; }
+      bridge.server.once('close', scheduleRetry);
       bridge.server.unref();
     } catch (e) {
       if (!warned && e.code !== 'EADDRINUSE') { console.error('Trae local bridge could not listen. Check its configured port.'); warned = true; }
-      if (!stopped) { retry = setTimeout(attempt, options.retryMs ?? 2000); retry.unref(); }
+      scheduleRetry();
     }
   };
   const ready = attempt();
-  return { ready, stop: async () => { stopped = true; clearTimeout(retry); await bridge?.close(); } };
+  return { ready, listening: () => !stopped && !!bridge?.server.listening,
+    stop: async () => { stopped = true; clearTimeout(retry); await bridge?.close(); } };
 }
