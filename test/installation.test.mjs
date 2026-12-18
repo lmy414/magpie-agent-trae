@@ -133,7 +133,7 @@ test('macOS requires a standard install for both the verified and evergreen chan
   assert.equal(layout.harness, path.join(app, 'modules/ai-agent/libharness.dylib'));
   assert.equal(layout.legacy, path.join(app, 'modules/ai-agent/libai_agent.dylib'));
 
-  for (const version of ['3.4.28', '3.4.32']) {
+  for (const version of ['3.4.28', '3.4.32', '3.4.38']) {
     setVersion(app, version);
     const expected = { platform: 'darwin', mode: 'native', trust: 'verified', app, version };
     assert.deepEqual(installation({ ...mac, strictBuildGuard: true }), expected);

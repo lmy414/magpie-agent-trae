@@ -38,7 +38,7 @@ Image support, tool calls, and reasoning depend on the upstream model. Upstream 
 
 The plugin scans the installed Trae CN libraries read-only and encodes the local bridge token and empty SK with AES-256-GCM. Windows 3.4.33, 3.4.37 and 3.4.38 provide all encoding parameters in `harness.dll`. Older Windows builds also use `ai_agent.dll`. The plugin reads the encoding parameters at runtime.
 
-Trae CN 3.4.32 on macOS requires only `libharness.dylib`. On older builds that include `libai_agent.dylib`, the plugin checks both libraries.
+Trae CN 3.4.32 and 3.4.38 on macOS require only `libharness.dylib`. The plugin detects the architecture of the installed Trae library. On older builds that include `libai_agent.dylib`, the plugin checks both libraries.
 
 Credential verification has two channels. Both finish before anything is written to the cloud.
 
@@ -62,6 +62,7 @@ Credential verification has two channels. Both finish before anything is written
 | macOS 3.4.20 | — | A reviewer verified model addition and removal, confirmed unchanged client files, and checked the app code signature |
 | macOS 3.4.28 | — | Both dylib SHA-256 hashes, credential derivation, catalog readback for four models, and one chat request verified |
 | macOS 3.4.32 | — | The plugin checks the SHA-256 hash of `libharness.dylib`. Automated tests cover single-library parsing and install detection in strict mode |
+| macOS 3.4.38 | 2.3.119685 | Verified official Apple Silicon and Intel library hashes and bidirectional compatibility with Windows for the bridge marker and empty SK. Signed-in model selection and chat on a Mac remain untested |
 
 macOS native sync requires a standard install at `/Applications/Trae CN.app` or `~/Applications/Trae CN.app`. Use manual setup for other macOS locations.
 
@@ -75,7 +76,7 @@ macOS native sync requires a standard install at `/Applications/Trae CN.app` or 
 
 | Situation | Behavior |
 | --- | --- |
-| The account has `ak` values, none decrypt | Throws `trae_credential_key_unverified`; no model is written |
+| Evergreen verification needs an existing `ak` and none decrypt | Throws `trae_credential_key_unverified` and writes no models |
 | A dual-library build has an empty catalog and allows provisional writes | Writes provisionally as `empty_catalog_provisional` and records the build after the first model reads back |
 | An unverified harness-only build has no existing `ak`, or a dual-library build disallows provisional writes | Throws `trae_credential_empty_catalog_unverified` before writing models |
 | An evergreen build passes verification | Saves its build fingerprints in `~/.config/magpie-trae/verified-builds.json` |
@@ -93,7 +94,7 @@ When `applicationName` exists and is not `trae-cn`, the client is treated as a n
 Install and sign in to Trae CN, configure a working model in Magpie, then install the plugin from GitHub Releases:
 
 ```sh
-magpie plugin add "github:lmy414/magpie-agent-trae#v0.4.6"
+magpie plugin add "github:lmy414/magpie-agent-trae#v0.4.7"
 ```
 
 ### Version check and manual upgrade
@@ -111,9 +112,9 @@ Set `MAGPIE_TRAE_NO_UPDATE_CHECK=1` or the `"updateCheck": false` plugin option 
 
 | Method | Command | Use |
 | --- | --- | --- |
-| GitHub Release | `magpie plugin add "github:lmy414/magpie-agent-trae#v0.4.6"` | Default; installs a published release tag |
+| GitHub Release | `magpie plugin add "github:lmy414/magpie-agent-trae#v0.4.7"` | Default; installs a published release tag |
 | Track main | `magpie plugin add "github:lmy414/magpie-agent-trae"` | Follows the `main` branch; works with `magpie plugin update` |
-| Offline | Download `magpie-agent-trae-0.4.6.tgz`, verify its SHA-256, extract it, then run `magpie plugin add .` from the `package` directory | No network access |
+| Offline | Download `magpie-agent-trae-0.4.7.tgz`, verify its SHA-256, extract it, then run `magpie plugin add .` from the `package` directory | No network access |
 
 The release page carries the `.tgz` and `SHA256SUMS.txt`: [Releases](https://github.com/lmy414/magpie-agent-trae/releases)
 
@@ -280,6 +281,16 @@ npm pack --dry-run    # inspect the package contents
 ```
 
 `npm test` covers credential channels, single- and dual-library scanning and hash verification, the circuit breaker, cold start, the sync journal, rollback, bridge authentication, and update checks. `npm run acceptance` uses a temporary home and local test servers to check Agent registration, catalog changes, forwarding, and Library restoration without calling real model accounts.
+
+### Check macOS builds from Windows
+
+Install the matching verified Windows build. Download the official arm64 and x64 macOS archives, check their SHA-512 hashes against the vendor update manifests and extract them separately. Pass both `.app` paths to the script.
+
+```sh
+node scripts/verify-macos-build.mjs "arm64/Trae CN.app" "x64/Trae CN.app"
+```
+
+The script reads only application files, checks the public bridge marker and empty SK in both directions and prints build fingerprints. Checking the model picker and chat still requires a signed-in Mac.
 
 ### Known issue
 

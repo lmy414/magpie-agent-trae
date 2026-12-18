@@ -14,6 +14,11 @@ const AAD_STACK_INITIALIZER = new RegExp(
   String.raw`\x66\xc7\x44\x24(?<zeroWord>.)\x00\x00\xc7\x44\x24(?<zeroDword>.)\x00\x00\x00\x00` +
   String.raw`\x48\xb8(?<first>[0-9]{8})\x48\x89\x44\x24(?<block>.)\x66\xc7\x44\x24(?<lastWord>.)(?<last>[0-9]{2})` +
   String.raw`\x48\x8d\x54\x24\k<block>\x41\xb8\x01\x00\x00\x00`, 'gs');
+// The Intel macOS build uses the same block layout with frame-relative stores.
+const DARWIN_X64_AAD_STACK_INITIALIZER = new RegExp(
+  String.raw`\x66\xc7\x45(?<zeroWord>.)\x00\x00\xc7\x45(?<zeroDword>.)\x00\x00\x00\x00` +
+  String.raw`\x48\xb8(?<first>[0-9]{8})\x48\x89\x45(?<block>.)\x66\xc7\x45(?<lastWord>.)(?<last>[0-9]{2})` +
+  String.raw`\x48\x8d\x75\k<block>\xba\x01\x00\x00\x00`, 'gs');
 // The macOS dylibs carry no backslash path, so the panic text of the same
 // source file locates the material instead. Each marker sits beside the same
 // 94-character hex run (64 hex key + 10-digit AAD + 20 hex salt).
@@ -72,12 +77,17 @@ const VERIFIED_BUILDS = {
     harness: 'cde5d8235a9e06cac7701fc3237b20c05c7c47ab52d53a63dc90642541554b34',
     legacy: null,
   },
+  '3.4.38-darwin': {
+    harness: 'fcbc325566aef1fc4c7783699075d5a14757c078782372e1bb9b2031863fb412',
+    intelHarness: '8b889c69a326fadffd65eddb644608943d78085b6f3f2ce7f0b8f8282846f378',
+    legacy: null,
+  },
 };
 let cachedProfile;
 
 // Vendor codec constants stay in the installed client. Scan with bounded memory;
 // neither the package nor the credential cache contains its AES key.
-function inspect(file, marker, { before, inlineAAD = false }) {
+function inspect(file, marker, { before, inlineAAD }) {
   const fd = fs.openSync(file, 'r'), hash = createHash('sha256');
   const chunk = Buffer.alloc(1024 * 1024);
   const keep = marker.length + before;
@@ -94,7 +104,7 @@ function inspect(file, marker, { before, inlineAAD = false }) {
         prefix = Buffer.from(window.subarray(at - before, at));
       }
       if (inlineAAD) {
-        for (const match of window.toString('latin1').matchAll(AAD_STACK_INITIALIZER)) {
+        for (const match of window.toString('latin1').matchAll(inlineAAD)) {
           if (match.index + match[0].length <= tail.length) continue;
           const { zeroWord, zeroDword, first, block, lastWord, last } = match.groups;
           const slot = block.charCodeAt(0);
@@ -145,6 +155,15 @@ function inspectDarwinHarness(file, marker, material) {
   return { prefix: Buffer.from(material), digest: hash.digest('hex') };
 }
 
+// Inspect the installed Mach-O. Bun and Trae can run under different
+// architectures on a Mac with Rosetta.
+function isIntelMachO(file) {
+  const header = Buffer.alloc(8);
+  const fd = fs.openSync(file, 'r');
+  try { fs.readSync(fd, header, 0, header.length, 0); } finally { fs.closeSync(fd); }
+  return header.readUInt32LE(0) === 0xfeedfacf && header.readUInt32LE(4) === 0x01000007;
+}
+
 /**
  * inspectDarwinHarnessOnly hashes a harness dylib and locates the single
  * 94-character credential run between the two panic markers. Trae CN 3.4.32
@@ -172,9 +191,12 @@ function inspectDarwinHarnessOnly(file) {
         const region = window.toString('latin1', start, end);
         const pattern = new RegExp(DARWIN_HARNESS_ONLY_MATERIAL.source, DARWIN_HARNESS_ONLY_MATERIAL.flags);
         for (const match of region.matchAll(pattern)) {
-          const absolute = windowStart + start + match.index;
-          if (absolute + match[0].length > seen) continue;
-          hits.set(absolute, match[0]);
+          // In 3.4.38 arm64 the previous literal ends in a hex digit. The
+          // first 94 bytes also satisfy the regex, but end one byte early.
+          const suffix = region.slice(match.index);
+          const shifted = /^[a-f0-9]{65}[0-9]{10}[a-f0-9]{20}$/.test(suffix);
+          const absolute = windowStart + start + match.index + Number(shifted);
+          hits.set(absolute, shifted ? suffix.slice(1) : match[0]);
         }
       }
       tail = Buffer.from(window.subarray(-keep));
@@ -244,7 +266,8 @@ export function readNativeCredentialProfile({ local = process.env.LOCALAPPDATA, 
   const layout = resolveTraeLayout({ platform, home, roaming, local, app: appOverride });
   const product = JSON.parse(fs.readFileSync(layout.product, 'utf8'));
   const version = product?.appVersion;
-  const key = layout.platform === 'darwin' ? `${version}-darwin` : version;
+  const darwin = layout.platform === 'darwin';
+  const key = darwin ? `${version}-darwin` : version;
   const build = Object.hasOwn(VERIFIED_BUILDS, key) ? VERIFIED_BUILDS[key] : null;
   if ((product?.applicationName !== undefined && product.applicationName !== 'trae-cn') ||
       (!build && (strict || !isEvergreenVersion(version)))) {
@@ -258,32 +281,31 @@ export function readNativeCredentialProfile({ local = process.env.LOCALAPPDATA, 
   if (build && Boolean(legacyStat) !== (build.legacy !== null)) {
     throw new Error('trae_credential_build_unsupported');
   }
-  const harnessOnly = layout.platform === 'darwin' && !legacyStat;
-  if (harnessOnly && (!build || build.legacy !== null) && !isEvergreenVersion(version)) {
-    throw new Error('trae_credential_version_unsupported');
-  }
   const identity = JSON.stringify([key, strict, cacheFile, layout.harness, harnessStat.size, harnessStat.mtimeMs,
     layout.legacy, legacyStat?.size, legacyStat?.mtimeMs]);
   if (cachedProfile?.identity === identity) return cachedProfile;
-  const darwin = layout.platform === 'darwin';
+  const intel = darwin && !legacyStat && (!build || build.intelHarness) && isIntelMachO(layout.harness);
   const legacy = legacyStat
     ? inspect(layout.legacy, darwin ? DARWIN_LEGACY_MARKER : SOURCE_MARKER, { before: 94 })
     : null;
-  const harness = harnessOnly
-    ? inspectDarwinHarnessOnly(layout.harness)
-    : darwin
-      ? inspectDarwinHarness(layout.harness, DARWIN_HARNESS_MARKER, legacy.prefix)
-      : inspect(layout.harness, HARNESS_MARKER, { before: 84, inlineAAD: !legacy });
+  let harness;
+  if (!darwin) {
+    harness = inspect(layout.harness, HARNESS_MARKER, { before: 84, inlineAAD: !legacy && AAD_STACK_INITIALIZER });
+  } else if (legacy) {
+    harness = inspectDarwinHarness(layout.harness, DARWIN_HARNESS_MARKER, legacy.prefix);
+  } else if (intel) {
+    harness = inspect(layout.harness, DARWIN_HARNESS_ONLY_MARKER, { before: 84, inlineAAD: DARWIN_X64_AAD_STACK_INITIALIZER });
+  } else {
+    harness = inspectDarwinHarnessOnly(layout.harness);
+  }
   const digests = { harness: harness.digest, legacy: legacy?.digest ?? null };
-  if (build && (digests.harness !== build.harness || digests.legacy !== build.legacy)) {
+  if (build && (digests.harness !== (intel ? build.intelHarness : build.harness) || digests.legacy !== build.legacy)) {
     throw new Error('trae_credential_build_unsupported');
   }
   const harnessText = harness.prefix.toString('latin1');
-  const material = harnessOnly
-    ? harness.prefix.toString('latin1')
-    : legacy
-      ? legacy.prefix.toString('latin1')
-    : harnessText.slice(0, 64) + harness.aad + harnessText.slice(64);
+  const material = harness.aad
+    ? harnessText.slice(0, 64) + harness.aad + harnessText.slice(64)
+    : (legacy ?? harness).prefix.toString('latin1');
   if (legacy && !darwin && material.slice(0, 64) + material.slice(74) !== harnessText) {
     throw new Error('trae_credential_profile_unknown');
   }

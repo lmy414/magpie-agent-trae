@@ -551,6 +551,22 @@ test('an existing ak that fails decryption stops the sync before any cloud write
   assert.equal(fs.existsSync(f.paths.verifiedBuilds), false);
 });
 
+test('a pinned macOS build syncs alongside an unreadable third-party entry without changing it', async t => {
+  const profile = testProfile({ version: '3.4.38', platform: 'darwin', verified: true, trust: 'verified',
+    digests: { harness: 'a'.repeat(64), legacy: null } });
+  const existing = { id: '9', model: 'other/model', name: 'Other', ak: 'not-an-envelope',
+    provider: 'custom_openai_compatible', baseURL: 'https://example.org/v1', status: true, detail: {} };
+  const f = credentialSetup(t, { profile, entries: [existing] });
+  const result = await f.sync();
+  assert.equal(result.state, 'synced');
+  assert.equal(result.trust, 'verified');
+  assert.deepEqual(f.api.entries[0], existing);
+  assert.deepEqual(f.api.entries.slice(1).map(entry => entry.model), models.map(model => model.id));
+  fs.unlinkSync(f.paths.control);
+  await f.sync();
+  assert.deepEqual(f.api.entries, [existing]);
+});
+
 test('a cold-start empty catalog is provisional and promoted after the first readback', async t => {
   const profile = testProfile();
   const f = credentialSetup(t, { profile });
