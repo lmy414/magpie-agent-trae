@@ -99,8 +99,8 @@ function windowsLibraries(root, { harnessOnly = false } = {}) {
 function writeProduct(app, product) {
   fs.writeFileSync(path.join(app, 'product.json'), JSON.stringify(product));
 }
-const derivedKey = () => {
-  const key = Buffer.from(MATERIAL.key, 'hex'), salt = Buffer.from(MATERIAL.salt, 'hex');
+const derivedKey = (hex = MATERIAL.key) => {
+  const key = Buffer.from(hex, 'hex'), salt = Buffer.from(MATERIAL.salt, 'hex');
   for (let i = 0; i < 8; i++) key[i] ^= salt[i];
   return { key, aad: Buffer.from(MATERIAL.aad) };
 };
@@ -436,6 +436,51 @@ test('a macOS harness-only build derives the credential run between both markers
   const acrossBoundaries = readNativeCredentialProfile({ platform: 'darwin', home });
   assert.deepEqual(acrossBoundaries.key, expected.key);
   assert.deepEqual(acrossBoundaries.aad, expected.aad);
+});
+
+test('macOS arm64 ignores an adjacent hex digit even when both alignments look valid', t => {
+  const home = tmp(t);
+  const app = path.join(home, 'Applications/Trae CN.app/Contents/Resources/app');
+  const modules = path.join(app, 'modules/ai-agent');
+  fs.mkdirSync(modules, { recursive: true });
+  writeProduct(app, { appVersion: '3.4.39', applicationName: 'trae-cn' });
+  const material = '1'.repeat(64) + MATERIAL.aad + MATERIAL.salt;
+  fs.writeFileSync(path.join(modules, 'libharness.dylib'), Buffer.concat([
+    Buffer.alloc(1024 * 1024 - 60), Buffer.from(`random too shortprefixf${material}key too short`),
+  ]));
+  const p = readNativeCredentialProfile({ platform: 'darwin', home });
+  const expected = derivedKey('1'.repeat(64));
+  assert.equal(decodeCredential(encodeCredential(LOCAL_TOKEN, expected), p), LOCAL_TOKEN);
+  assert.equal(p.verified, false);
+  writeProduct(app, { appVersion: '3.4.38', applicationName: 'trae-cn' });
+  assert.throws(() => readNativeCredentialProfile({ platform: 'darwin', home }), /trae_credential_build_unsupported/);
+});
+
+test('macOS Intel uses the installed architecture and rejects ambiguous or unpinned bytes', t => {
+  const home = tmp(t);
+  const app = path.join(home, 'Applications/Trae CN.app/Contents/Resources/app');
+  const modules = path.join(app, 'modules/ai-agent');
+  fs.mkdirSync(modules, { recursive: true });
+  writeProduct(app, { appVersion: '3.4.39', applicationName: 'trae-cn' });
+  const file = path.join(modules, 'libharness.dylib');
+  const header = Buffer.from('cffaedfe07000001', 'hex');
+  const code = Buffer.concat([
+    Buffer.from('66c745ce0000c745ca0000000048b8', 'hex'), Buffer.from(MATERIAL.aad.slice(0, 8)),
+    Buffer.from('488945c066c745c8', 'hex'), Buffer.from(MATERIAL.aad.slice(8)),
+    Buffer.from('488d75c0ba01000000', 'hex'),
+  ]);
+  const region = Buffer.from(`random too short${MATERIAL.key}${MATERIAL.salt}key too short`);
+  const read = () => readNativeCredentialProfile({ platform: 'darwin', home });
+  for (const bytes of [[header, region], [header, code, code, region]]) {
+    fs.writeFileSync(file, Buffer.concat(bytes));
+    assert.throws(read, /trae_credential_profile_unknown/);
+  }
+  fs.writeFileSync(file, Buffer.concat([header, code, region]));
+  const p = read();
+  assert.equal(decodeCredential(encodeCredential(LOCAL_TOKEN, p), derivedKey()), LOCAL_TOKEN);
+  assert.equal(p.verified, false);
+  writeProduct(app, { appVersion: '3.4.38', applicationName: 'trae-cn' });
+  assert.throws(read, /trae_credential_build_unsupported/);
 });
 
 test('a macOS harness-only build fails closed for malformed material', t => {
