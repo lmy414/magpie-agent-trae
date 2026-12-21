@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { syncModels, syncPaths, modelRequest, startModelSync } from '../sync.mjs';
+import { syncModels, syncPaths, modelRequest, startModelSync, write } from '../sync.mjs';
 import { TraeAPI, readSession } from '../trae-api.mjs';
 import { encodeCredential, decodeCredential } from '../trae-local-token.mjs';
 import { LOCAL_TOKEN } from '../bridge.mjs';
@@ -16,7 +16,7 @@ const models = [{ id: 'fixture/one', name: 'One', context: 128000, output: 16000
   { id: 'fixture/two', name: 'Two', context: 64000, output: 8000, images: false, efforts: [] }];
 
 class MemoryAPI {
-  session = { account: 'fixture-account' };
+  session = { account: 'a'.repeat(64) };
   entries = [];
   writes = [];
   nextID = 100;
@@ -243,10 +243,93 @@ test('eventually consistent native catalog is read back before confirming an upd
   assert.equal(f.api.entries[0].detail.model_hyper_params.prompt_max_tokens, 256000);
 });
 
-test('account changes never apply another account journal', async t => {
-  const f = setup(t); await f.sync(); const count = f.api.writes.length;
-  f.api.session.account = 'different-account';
-  await assert.rejects(f.sync(), /trae_account_changed/); assert.equal(f.api.writes.length, count);
+test('account changes archive the old journal and sync only the new account', async t => {
+  const f = setup(t);
+  const accountA = 'a'.repeat(64), accountB = 'b'.repeat(64);
+  f.api.session.account = accountA;
+  await f.sync();
+  const apiA = f.api, writesA = apiA.writes.length;
+  const apiB = new MemoryAPI(); apiB.session.account = accountB;
+  const syncB = () => syncModels({ paths: f.paths, apiFactory: () => apiB, credentialFactory: () => fixtureAK });
+
+  const result = await syncB();
+  assert.equal(result.state, 'synced');
+  assert.equal(apiA.writes.length, writesA);
+  assert.deepEqual(apiA.entries.map(entry => entry.model), models.map(model => model.id));
+  assert.deepEqual(apiB.entries.map(entry => entry.model), models.map(model => model.id));
+  assert.equal(JSON.parse(fs.readFileSync(f.paths.state, 'utf8')).account, accountB);
+  assert.deepEqual(JSON.parse(fs.readFileSync(f.paths.journal(accountA), 'utf8')).account, accountA);
+  assert.equal(fs.existsSync(f.paths.journal(accountB)), false);
+});
+
+test('a disconnected account switch with no current journal is safe and retains the old archive', async t => {
+  const f = setup(t);
+  const accountA = 'a'.repeat(64), accountB = 'b'.repeat(64);
+  f.api.session.account = accountA;
+  await f.sync();
+  const apiB = new MemoryAPI(); apiB.session.account = accountB;
+  fs.writeFileSync(f.paths.control, '{}');
+
+  const result = await syncModels({ paths: f.paths, apiFactory: () => apiB, credentialFactory: () => fixtureAK });
+  assert.equal(result.state, 'disconnected');
+  assert.equal(apiB.writes.length, 0);
+  assert.deepEqual(apiB.entries, []);
+  assert.equal(JSON.parse(fs.readFileSync(f.paths.state, 'utf8')).account, accountB);
+  assert.equal(fs.existsSync(f.paths.journal(accountA)), true);
+});
+
+test('switching back to an archived account while disconnected withdraws its orphaned entries', async t => {
+  const f = setup(t);
+  const accountA = 'a'.repeat(64), accountB = 'b'.repeat(64);
+  f.api.session.account = accountA;
+  await f.sync();
+  const apiA = f.api;
+  const apiB = new MemoryAPI(); apiB.session.account = accountB;
+  await syncModels({ paths: f.paths, apiFactory: () => apiB, credentialFactory: () => fixtureAK });
+  fs.writeFileSync(f.paths.control, '{}');
+
+  const result = await syncModels({ paths: f.paths, apiFactory: () => apiA, credentialFactory: () => fixtureAK });
+  assert.equal(result.state, 'disconnected');
+  assert.deepEqual(apiA.entries, []);
+  assert.deepEqual(apiB.entries.map(entry => entry.model), models.map(model => model.id));
+  assert.equal(fs.existsSync(f.paths.journal(accountA)), false);
+  assert.equal(fs.existsSync(f.paths.journal(accountB)), true);
+  assert.deepEqual(JSON.parse(fs.readFileSync(f.paths.state, 'utf8')).entries, {});
+});
+
+test('invalid journal account hashes fail closed without creating an archive path', async t => {
+  const f = setup(t);
+  fs.writeFileSync(f.paths.state, JSON.stringify({ version: 2, account: '../outside', entries: {}, pending: null }));
+  await assert.rejects(f.sync(), /sync_account_invalid/);
+  assert.equal(f.api.writes.length, 0);
+  assert.deepEqual(fs.readdirSync(path.dirname(f.paths.state)).filter(name => name.includes('outside')), []);
+});
+
+test('atomic writes retry transient Windows rename failures and leave no temporary files', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'trae-write-test-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, 'state.json');
+  let attempts = 0;
+  const renameSync = (source, destination) => {
+    attempts++;
+    if (attempts < 3) { const error = new Error('temporarily locked'); error.code = 'EPERM'; throw error; }
+    fs.renameSync(source, destination);
+  };
+  write(file, { ok: true }, { platform: 'win32', renameSync });
+  assert.equal(attempts, 3);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { ok: true });
+  assert.deepEqual(fs.readdirSync(root).filter(name => name.endsWith('.tmp')), []);
+});
+
+test('atomic writes surface exhausted Windows rename failures and clean the temporary file', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'trae-write-test-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, 'state.json');
+  let attempts = 0;
+  const renameSync = () => { attempts++; const error = new Error('still locked'); error.code = 'EBUSY'; throw error; };
+  assert.throws(() => write(file, { ok: true }, { platform: 'win32', renameSync }), /still locked/);
+  assert.equal(attempts, 6);
+  assert.deepEqual(fs.readdirSync(root).filter(name => name.endsWith('.tmp')), []);
 });
 
 test('lost create response is recovered without duplicate creation', async t => {
@@ -650,7 +733,7 @@ test('the real TraeAPI parser carries an evergreen cold start through to a cache
       provider: body.provider, name: body.display_name, ak: body.ak, baseURL: body.base_url, detail: body.config_detail });
     return Response.json({ code: 0 });
   };
-  const session = { account: 'fixture-account', headers: {}, origin: 'https://trae-api-cn.mchost.guru', tenant: '' };
+  const session = { account: 'a'.repeat(64), headers: {}, origin: 'https://trae-api-cn.mchost.guru', tenant: '' };
   const result = await syncModels({ paths: f.paths, profileFactory: () => profile,
     apiFactory: ({ encodeEmptySecret }) => new TraeAPI(session, { request, encodeEmptySecret }) });
   assert.equal(result.state, 'synced');

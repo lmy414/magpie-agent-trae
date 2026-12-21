@@ -158,7 +158,7 @@ The bridge listens on `127.0.0.1:3498` by default and accepts only local request
 
 The sync process checks the connection configuration every 5 seconds. While the configuration stays the same it rechecks the Trae account catalog every 60 seconds. API requests and readback take additional time, so the check interval is not the sync duration.
 
-The plugin records each pending write before calling the API, then verifies it with a readback. If a response is lost, the next sync reads the catalog before deciding whether to retry. On removal or disconnect it acts only on journaled entries. It preserves user-edited entries and reports `model_edited_in_trae`. If the account changes, the plugin stops using the old account's journal.
+The sync process records each pending write before calling the API, then verifies it with a readback. If a response is lost, the next sync queries the catalog before deciding whether to retry. On model removal or disconnect it acts only on entries journaled for the current account. It preserves user-edited entries and reports `model_edited_in_trae`. When the account changes, it atomically archives the old account journal as `managed-models.<accountHash>.json`, then loads that account's own archive or starts an empty journal. The new account syncs normally, and disconnecting with no journal for the new account reaches `disconnected` without using an old account's IDs, entries, or snapshots. If the old account is selected again while disconnected, the plugin restores that account's archive, withdraws orphaned entries, and removes the archive after cleanup.
 
 ## Configuration and Environment Variables
 
@@ -204,6 +204,7 @@ Default options in `package.json`:
 | `magpie-trae update [--check]` | Check GitHub Releases; without `--check`, hand the latest release tag to `magpie plugin add` |
 | `magpie-trae serve` | Run only the bridge, without native sync, for troubleshooting |
 | `magpie-trae restore-client` | Clean up only the 0.3.x Windows client loader |
+| `magpie-trae reset-journal` | Archive the active journal as an account-isolated backup, clear a stuck sync state, and start from an empty active journal |
 
 `update` prints JSON. `action` is one of `checked`, `up_to_date`, `updated`, `failed`, or `error`. Only `failed` and `error` set exit code 1. A failed install includes a `hint` you can run by hand.
 
@@ -220,7 +221,8 @@ For error `4028`, expand the details in Trae. `sync.state: synced` only confirms
 | File | Location | Contents |
 | --- | --- | --- |
 | Connection | `~/.config/magpie-trae/connection.json` | Magpie gateway URL, key, and selected models; may contain credentials |
-| Recovery journal | `~/.config/magpie-trae/managed-models.json` | Sync journal used to roll back on disconnect; may contain credentials |
+| Recovery journal | `~/.config/magpie-trae/managed-models.json` | Active journal for the signed-in account, used for rollback on disconnect; may contain credentials |
+| Account archive journals | `~/.config/magpie-trae/managed-models.<accountHash>.json` | Account-hash-isolated journals retained for a later switch back and orphan cleanup; may contain credentials |
 | Sync status | `~/.config/magpie-trae/sync-status.json` | State, model count, error code, `trust` channel |
 | Credential cache | `~/.config/magpie-trae/local-credential.json` | Encoded local bridge token, bound to the current build |
 | Build cache | `~/.config/magpie-trae/verified-builds.json` | Library layout, SHA-256 hashes, and verification time |
@@ -238,15 +240,18 @@ The state directory is `0700` and files are `0600`.
 | `trae_credential_profile_unknown` | Credential structure is missing or ambiguous, or cross-library checks failed | Check the installation and upgrade the plugin |
 | `trae_credential_self_check_failed` | An encoded value does not decode back | Upgrade the plugin and report the logs |
 | `model_edited_in_trae` | An entry was edited by hand in Trae | The plugin keeps it and stops overwriting |
-| `trae_account_changed` | The signed-in account differs from the journal | The plugin stops using the old journal; confirm the account and resync |
-| `trae_journal_scope_changed` | The enterprise tenant or API origin changed | Return to the recorded scope to finish withdrawal, or disconnect and reconnect |
+| `trae_account_changed` | The legacy active journal belongs to another signed-in account | The plugin archives the old journal and loads the current account's archive. Run `magpie-trae reset-journal` to archive the active journal immediately |
+| `sync_account_invalid` | The session or journal account is not a 64-character lowercase hexadecimal hash | The plugin refuses cloud reads and writes. Inspect the journal and use `magpie-trae reset-journal` |
+| `sync_journal_account_mismatch` | The archive filename and journal account hash differ | The plugin refuses the archive. Repair or move the anomalous file, then retry |
+| `trae_journal_scope_changed` | The enterprise tenant or API origin changed | Return to the original scope to finish withdrawal, or disconnect before reconnecting |
 
 For issue reports, share the plugin and Trae versions, error codes, and status information with credentials removed. Connection and recovery files may contain credentials; do not upload them.
 
 ## Rollback, Uninstall, and Legacy Cleanup
 
 - Manual setup: disable Trae in Magpie, remove unwanted manual entries under **Settings → Models** in Trae, then uninstall the plugin.
-- Native sync: disable Trae in Magpie, wait for the sync status to become `disconnected`, then uninstall. Keep `managed-models.json` until rollback finishes.
+- Native sync: disable Trae in Magpie, wait for the sync status to become `disconnected`, then uninstall. Keep the active journal and all `managed-models.<accountHash>.json` archives until rollback finishes.
+- If an account switch leaves sync stuck, run `magpie-trae reset-journal`. It archives the active journal and clears the `pending` status. The next sync starts a new active journal for the signed-in account.
 - Roll back a version: `magpie plugin add "github:lmy414/magpie-agent-trae#v0.4.1"`, or use the matching `.tgz`.
 
 ### Legacy 0.3.x cleanup
