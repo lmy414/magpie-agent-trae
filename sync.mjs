@@ -6,11 +6,13 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { TraeAPI, readSession, ORIGIN } from './trae-api.mjs';
 import { LOCAL_TOKEN } from './bridge.mjs';
 import { readUpdateStatus } from './updater.mjs';
-import { syncPaths } from './state-paths.mjs';
+import { syncPaths, accountJournalPath, validateAccountHash } from './state-paths.mjs';
 import { encodeCredential, decodeCredential, localCredential, readNativeCredentialProfile,
   recordVerifiedBuild, verifyCredentialProfileAgainstCatalog } from './trae-local-token.mjs';
 
 const CREDENTIAL_FORMAT = 2; // Both AK and empty SK use native envelopes.
+const WINDOWS_RENAME_RETRIES = 5;
+const WINDOWS_RENAME_ERRORS = new Set(['EPERM', 'EBUSY', 'EACCES']);
 
 export { syncPaths };
 
@@ -18,11 +20,25 @@ function read(file, fallback) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); }
   catch (e) { if (e.code === 'ENOENT') return fallback; throw new Error('sync_file_unreadable'); }
 }
-function write(file, value) {
+function shortBackoff(attempt) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(50, 5 * (attempt + 1)));
+}
+function renameWithRetry(source, destination, { platform = process.platform, renameSync = fs.renameSync } = {}) {
+  for (let attempt = 0; ; attempt++) {
+    try { renameSync(source, destination); return; }
+    catch (error) {
+      if (platform !== 'win32' || !WINDOWS_RENAME_ERRORS.has(error.code) || attempt >= WINDOWS_RENAME_RETRIES) throw error;
+      shortBackoff(attempt);
+    }
+  }
+}
+export function write(file, value, { platform = process.platform, renameSync = fs.renameSync } = {}) {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const temporary = `${file}.${randomUUID()}.tmp`;
-  try { fs.writeFileSync(temporary, JSON.stringify(value, null, 2), { mode: 0o600, flag: 'wx' }); fs.renameSync(temporary, file); }
-  finally { fs.rmSync(temporary, { force: true }); }
+  try {
+    fs.writeFileSync(temporary, JSON.stringify(value, null, 2), { mode: 0o600, flag: 'wx' });
+    renameWithRetry(temporary, file, { platform, renameSync });
+  } finally { fs.rmSync(temporary, { force: true }); }
 }
 function lock(file) {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
@@ -39,6 +55,89 @@ function lock(file) {
   };
   attempt();
   return () => { if (read(file)?.key === key) fs.unlinkSync(file); };
+}
+
+function journalPath(paths, accountHash) {
+  validateAccountHash(accountHash);
+  return typeof paths.journal === 'function' ? paths.journal(accountHash) : accountJournalPath(path.dirname(paths.state), accountHash);
+}
+
+function journalFilePattern(paths) {
+  const base = path.basename(paths.state, path.extname(paths.state)).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`^${base}\\.([a-f0-9]{64})\\.json$`);
+}
+
+export function journalFiles(paths = syncPaths()) {
+  let names;
+  try { names = fs.readdirSync(path.dirname(paths.state)); }
+  catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+  const pattern = journalFilePattern(paths);
+  return names.filter(name => pattern.test(name)).map(name => path.join(path.dirname(paths.state), name));
+}
+
+export function hasJournal(paths = syncPaths()) {
+  return fs.existsSync(paths.state) || journalFiles(paths).length > 0;
+}
+
+function journalAccount(state) {
+  return validateAccountHash(state?.account);
+}
+
+function emptyJournal(account) {
+  return { version: 2, account, entries: {}, pending: null };
+}
+
+function readAccountJournal(paths, account) {
+  const state = read(journalPath(paths, account), null);
+  if (!state) return null;
+  if (journalAccount(state) !== account) throw new Error('sync_journal_account_mismatch');
+  return state;
+}
+
+function archiveActiveJournal(paths, state) {
+  const account = journalAccount(state);
+  const destination = journalPath(paths, account);
+  if (fs.existsSync(destination)) {
+    write(destination, state);
+    fs.rmSync(paths.state, { force: true });
+  } else renameWithRetry(paths.state, destination);
+  return destination;
+}
+
+function activateJournal(paths, state, account) {
+  if (journalAccount(state) !== account) throw new Error('sync_journal_account_mismatch');
+  write(paths.state, state);
+  fs.rmSync(journalPath(paths, account), { force: true });
+  return state;
+}
+
+function selectJournal(paths, legacy, account) {
+  if (legacy) {
+    const owner = journalAccount(legacy);
+    if (owner === account) return legacy;
+    // Validate the destination before moving the old active journal, so a
+    // malformed archive cannot leave the active journal half-transitioned.
+    const current = readAccountJournal(paths, account);
+    archiveActiveJournal(paths, legacy);
+    return current ? activateJournal(paths, current, account) : emptyJournal(account);
+  }
+  const current = readAccountJournal(paths, account);
+  return current ? activateJournal(paths, current, account) : null;
+}
+
+export function resetJournal({ paths = syncPaths() } = {}) {
+  const unlock = lock(paths.lock);
+  try {
+    const state = read(paths.state, null);
+    let account, archive;
+    if (state) {
+      account = journalAccount(state);
+      archive = archiveActiveJournal(paths, state);
+    }
+    const updatedAt = new Date().toISOString();
+    write(paths.status, { state: 'disconnected', models: 0, code: 'journal_reset', updatedAt });
+    return { state: archive ? 'archived' : 'not_found', ...(account ? { account } : {}), ...(archive ? { archive } : {}), updatedAt };
+  } finally { unlock(); }
 }
 
 export function modelRequest(model, endpoint, ak) {
@@ -97,10 +196,20 @@ export async function syncModels({ paths = syncPaths(), app, port = 3498,
   try {
     const control = read(paths.control, null);
     const connected = control?.version === 2 && typeof control.gatewayKey === 'string' && !!control.gatewayKey && Array.isArray(control.models);
-    let state = read(paths.state, null);
-    if (!connected && !state) return { state: 'disconnected', models: 0 };
+    const legacy = read(paths.state, null);
+    if (!connected && !legacy && !journalFiles(paths).length) {
+      const result = { state: 'disconnected', models: 0, updatedAt: new Date().toISOString() };
+      write(paths.status, result);
+      return result;
+    }
     const api = apiFactory ? await apiFactory({ encodeEmptySecret }) : new TraeAPI(readSession({ app }), { encodeEmptySecret });
-    if (state && state.account !== api.session.account) throw new Error('trae_account_changed');
+    const account = validateAccountHash(api.session?.account);
+    let state = selectJournal(paths, legacy, account);
+    if (!connected && !state) {
+      const result = { state: 'disconnected', models: 0, updatedAt: new Date().toISOString() };
+      write(paths.status, result);
+      return result;
+    }
     const origin = api.session.origin || ORIGIN;
     const tenant = api.session.tenant || '';
     const unrecordedOrigin = state && state.origin == null;
@@ -125,7 +234,7 @@ export async function syncModels({ paths = syncPaths(), app, port = 3498,
         allowEmpty: allowUnverifiedEmptyCatalog, cacheFile: paths.verifiedBuilds,
       });
     }
-    state ||= { version: 2, account: api.session.account, entries: {}, pending: null };
+    state ||= emptyJournal(account);
     if (unrecordedOrigin && originChanged) {
       // Main-era journals assumed the default origin. Do not replay pending work across origins.
       state.pending = null;
@@ -280,7 +389,13 @@ export async function syncModels({ paths = syncPaths(), app, port = 3498,
 }
 
 export function startModelSync(options = {}) {
-  let busy = null, stopped = false, last = '', previous = '', checked = 0;
+  let busy = null, stopped = false, last = '', previous = '', previousJournal = '', checked = 0;
+  const journalSignature = paths => {
+    try {
+      const stat = fs.statSync(paths.state);
+      return `${stat.mtimeMs}:${stat.size}`;
+    } catch (error) { return error.code === 'ENOENT' ? 'missing' : 'unavailable'; }
+  };
   // The background sync reduces every error to a short code for the status
   // file. The real reason is logged here too, or a path-bearing failure such
   // as ENOENT would read as nothing but trae_sync_failed.
@@ -295,9 +410,10 @@ export function startModelSync(options = {}) {
       checked = 0;
       try { if (JSON.parse(content).gatewayKey) return; } catch { /* Let syncModels report malformed files. */ }
     }
-    if (content === previous && Date.now() - checked < 60000) return;
+    const journal = journalSignature(paths);
+    if (content === previous && journal === previousJournal && Date.now() - checked < 60000) return;
     checked = Date.now();
-    busy = syncModels(options).then(() => { last = ''; previous = content; }).catch(e => {
+    busy = syncModels(options).then(() => { last = ''; previous = content; previousJournal = journalSignature(paths); }).catch(e => {
       if (e.message === 'sync_busy') return;
       const code = /^[a-z_0-9]+$/.test(e.message) ? e.message : 'trae_sync_failed';
       const fresh = code !== last;

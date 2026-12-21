@@ -3,6 +3,7 @@ import { createBridge, DEFAULT_PORT, LOCAL_TOKEN } from './bridge.mjs';
 import { restoreLegacyClientRefresh } from './legacy-client-refresh.mjs';
 import { installation } from './installation.mjs';
 import { runManualUpdate } from './updater.mjs';
+import { resetJournal } from './sync.mjs';
 
 const command = process.argv[2] || 'status';
 const port = Number(process.env.MAGPIE_TRAE_PORT || DEFAULT_PORT);
@@ -24,6 +25,17 @@ if (command === 'setup') {
 } else if (command === 'restore-client') {
   const result = restoreLegacyClientRefresh();
   console.log(JSON.stringify(result, null, 2));
+} else if (command === 'reset-journal') {
+  try {
+    const result = resetJournal();
+    if (result.state === 'archived') {
+      console.log(`已将当前同步日志归档到 ${result.archive}，账号 ${result.account} 的回滚记录已保留。重新启用 Trae 接入后会按当前登录账号开始新的同步。`);
+    } else console.log('当前没有活动同步日志，已清除卡住的同步状态。');
+    console.log(JSON.stringify(result, null, 2));
+  } catch (error) {
+    console.error(`reset-journal_failed: ${error.message}`);
+    process.exitCode = 1;
+  }
 } else if (command === 'serve') {
   const bridge = createBridge({ port, nativeSync: false });
   await bridge.listen();
@@ -53,4 +65,4 @@ if (command === 'setup') {
     else console.error(`Trae bridge at ${address} is not answering. Keep Magpie running and enable this plugin.`);
     process.exitCode = 1;
   }
-} else { console.error('Usage: magpie-trae status|models|setup|update|serve|restore-client'); process.exitCode = 1; }
+} else { console.error('Usage: magpie-trae status|models|setup|update|serve|restore-client|reset-journal'); process.exitCode = 1; }
