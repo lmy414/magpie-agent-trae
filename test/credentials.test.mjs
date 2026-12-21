@@ -4,6 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import crypto from 'node:crypto';
+import { syncBuiltinESMExports } from 'node:module';
 import { encodeCredential, decodeCredential, localCredential, readNativeCredentialProfile,
   recordVerifiedBuild, verifyCredentialProfileAgainstCatalog } from '../trae-local-token.mjs';
 import { LOCAL_TOKEN } from '../bridge.mjs';
@@ -462,9 +464,9 @@ test('a macOS harness-only build derives the credential run between both markers
   assert.deepEqual(acrossBoundaries.aad, expected.aad);
 });
 
-test('macOS arm64 ignores an adjacent hex digit even when both alignments look valid', t => {
+test('macOS arm64 keeps the unshifted run when an adjacent hex digit also forms a match', t => {
   const { home, app, file } = darwinHarnessOnlyApp(t, '3.4.39');
-  const key = 'a'.repeat(64);
+  const key = '0123456789abcdef'.repeat(3) + '0123456789012345';
   const material = key + MATERIAL.aad + MATERIAL.salt;
   fs.writeFileSync(file, Buffer.concat([
     Buffer.alloc(1024 * 1024 - 60), Buffer.from(`random too shortprefixf${material}key too short`),
@@ -479,25 +481,47 @@ test('macOS arm64 ignores an adjacent hex digit even when both alignments look v
 
 test('macOS 3.4.33 preserves the unshifted credential run for cached credentials', t => {
   const { home, file } = darwinHarnessOnlyApp(t, '3.4.33');
-  const bytes = darwinHarnessOnlyBytes(MATERIAL.key, MATERIAL.aad, MATERIAL.salt, '3.4.33');
+  const key = '1'.repeat(64);
+  const bytes = Buffer.from(`random too shortprefixf${key}${MATERIAL.aad}${MATERIAL.salt}key too short`);
   fs.writeFileSync(file, bytes);
-  const cached = encodeCredential(LOCAL_TOKEN, derivedKey());
+  const expected = derivedKey(key);
+  const cached = encodeCredential(LOCAL_TOKEN, expected);
   const profile = readNativeCredentialProfile({ platform: 'darwin', home });
-  assert.deepEqual(profile.key, derivedKey().key);
-  assert.deepEqual(profile.aad, derivedKey().aad);
+  assert.deepEqual(profile.key, expected.key);
+  assert.deepEqual(profile.aad, expected.aad);
   assert.equal(decodeCredential(cached, profile), LOCAL_TOKEN);
   assert.deepEqual(profile.digests, { harness: createHash('sha256').update(bytes).digest('hex'), legacy: null });
 });
 
-test('macOS 3.4.38 still selects the shifted credential run', t => {
-  const { home, file } = darwinHarnessOnlyApp(t, '3.4.39');
-  const bytes = darwinHarnessOnlyBytes(MATERIAL.key, MATERIAL.aad, MATERIAL.salt, '3.4.38');
+test('macOS 3.4.38 selects the shifted credential run', t => {
+  const { home, file } = darwinHarnessOnlyApp(t, '3.4.38');
+  const key = '0123456789abcdef'.repeat(3) + '0123456789012345';
+  const bytes = darwinHarnessOnlyBytes(key, MATERIAL.aad, MATERIAL.salt, '3.4.38');
   fs.writeFileSync(file, bytes);
-  const profile = readNativeCredentialProfile({ platform: 'darwin', home });
-  const expected = derivedKey(`a${MATERIAL.key.slice(1)}`);
-  assert.deepEqual(profile.key, expected.key);
-  assert.deepEqual(profile.aad, expected.aad);
-  assert.equal(decodeCredential(encodeCredential(LOCAL_TOKEN, expected), profile), LOCAL_TOKEN);
+  const expected = derivedKey(key);
+  const cached = encodeCredential(LOCAL_TOKEN, expected);
+
+  // The synthetic fixture cannot have the official 3.4.38 dylib digest. Keep
+  // the real product version and parser path while substituting only that
+  // public digest, so a wrong material selection still fails authenticated
+  // decryption below.
+  const originalCreateHash = crypto.createHash;
+  crypto.createHash = (...args) => {
+    const hash = originalCreateHash(...args);
+    hash.digest = () => 'fcbc325566aef1fc4c7783699075d5a14757c078782372e1bb9b2031863fb412';
+    return hash;
+  };
+  syncBuiltinESMExports();
+  try {
+    const profile = readNativeCredentialProfile({ platform: 'darwin', home });
+    assert.deepEqual(profile.key, expected.key);
+    assert.deepEqual(profile.aad, expected.aad);
+    assert.equal(decodeCredential(cached, profile), LOCAL_TOKEN);
+    assert.equal(profile.trust, 'verified');
+  } finally {
+    crypto.createHash = originalCreateHash;
+    syncBuiltinESMExports();
+  }
 });
 
 test('macOS Intel uses the installed architecture and rejects ambiguous or unpinned bytes', t => {
@@ -540,6 +564,7 @@ test('a macOS harness-only build fails closed for malformed material', t => {
     `random too short${material}`,
     `random too short${'FIXTURE0'}key too short`,
     `random too short${material}${'FIXTURE0'}${material}key too short`,
+    `random too shortprefixf${'1'.repeat(64)}${MATERIAL.aad}${MATERIAL.salt}fkey too short`,
     `random too short${'x'.repeat(8192)}${material}key too short`,
   ];
   for (const bytes of cases) {

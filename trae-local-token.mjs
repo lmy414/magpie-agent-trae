@@ -211,16 +211,30 @@ function inspectDarwinHarnessOnly(file, version) {
         const end = window.indexOf(DARWIN_HARNESS_ONLY_MARKER, start);
         if (end < 0 || end - start > DARWIN_HARNESS_WINDOW) continue;
         const region = window.toString('latin1', start, end);
-        const pattern = new RegExp(DARWIN_HARNESS_ONLY_MATERIAL.source, DARWIN_HARNESS_ONLY_MATERIAL.flags);
-        for (const match of region.matchAll(pattern)) {
+        const pattern = new RegExp(`(?=(${DARWIN_HARNESS_ONLY_MATERIAL.source}))`, 'g');
+        const matches = [...region.matchAll(pattern)];
+        const allowsShift = allowsShiftedDarwinMaterial(version);
+        for (let index = 0; index < matches.length; index++) {
+          const match = matches[index];
+          // A hexadecimal byte immediately before a digit-ending key can make
+          // the 94-byte pattern match at both offsets. For non-shifted builds,
+          // the left match is only an overlap prefix, so keep the later run.
+          const overlapsPrevious = matches[index - 1]?.index === match.index - 1;
+          const overlapsNext = matches[index + 1]?.index === match.index + 1;
+          const candidateEnd = match.index + match[1].length;
+          const candidateIsBounded = candidateEnd === region.length || !/[a-f0-9]/.test(region[candidateEnd]);
+          if (!allowsShift && overlapsNext) continue;
+          if (!allowsShift && overlapsPrevious && !candidateIsBounded) {
+            throw new Error('trae_credential_profile_unknown');
+          }
           // In 3.4.38 arm64 the previous literal ends in a hex digit. The
           // first 94 bytes also satisfy the regex, but end one byte early.
           const suffix = region.slice(match.index);
           logDarwinHarnessOnlyText(version, region, match);
-          const shifted = allowsShiftedDarwinMaterial(version) &&
+          const shifted = allowsShift &&
             /^[a-f0-9]{65}[0-9]{10}[a-f0-9]{20}$/.test(suffix);
           const absolute = windowStart + start + match.index + Number(shifted);
-          hits.set(absolute, shifted ? suffix.slice(1) : match[0]);
+          hits.set(absolute, shifted ? suffix.slice(1) : match[1]);
         }
       }
       tail = Buffer.from(window.subarray(-keep));
