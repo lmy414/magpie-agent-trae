@@ -32,6 +32,10 @@ const DARWIN_LEGACY_MARKER = Buffer.from('ciphertext too short');
 // inside this window past the marker.
 const DARWIN_HARNESS_WINDOW = 4096;
 const DARWIN_HARNESS_ONLY_MATERIAL = /[0-9a-f]{64}[0-9]{10}[0-9a-f]{20}/g;
+// 3.4.38 arm64 places one extra hexadecimal byte before the shared 94-byte
+// run. Keep that exception version-scoped so earlier harness-only builds keep
+// the material that their existing cached credentials were derived from.
+const DARWIN_SHIFTED_MATERIAL_VERSIONS = new Set(['3.4.38']);
 const VERIFIED_BUILDS = {
   '3.4.18': {
     harness: '11b4c76ac34c31a93a5bf4992444e4c406cfd293dcefd89a73d11801841dcb48',
@@ -122,6 +126,23 @@ function inspect(file, marker, { before, inlineAAD }) {
 }
 
 /**
+ * 判断指定版本是否允许凭据材料右移一个字节。
+ */
+function allowsShiftedDarwinMaterial(version) {
+  return DARWIN_SHIFTED_MATERIAL_VERSIONS.has(version);
+}
+
+/**
+ * 输出 macOS harness-only 解析阶段的关键诊断信息。
+ */
+function logDarwinHarnessOnlyText(version, region, match) {
+  const suffix = region.slice(match.index);
+  const shifted = allowsShiftedDarwinMaterial(version) &&
+    /^[a-f0-9]{65}[0-9]{10}[a-f0-9]{20}$/.test(suffix);
+  console.log(`Trae credential: ${version} harness-only material at ${match.index}, shifted=${shifted}`);
+}
+
+/**
  * inspectDarwinHarness hashes a macOS harness dylib and locates the copy of the
  * credential material that follows its panic marker. The material read from the
  * legacy dylib is the needle, so a run shifted by neighbouring bytes cannot be
@@ -169,9 +190,10 @@ function isIntelMachO(file) {
  * 94-character credential run between the two panic markers. Trae CN 3.4.32
  * no longer ships the legacy macOS dylib, but its harness still carries the
  * complete run; matching both markers keeps nearby string tables from being
- * mistaken for the credential material.
+ * mistaken for the credential material. Only 3.4.38 may shift the run by one
+ * byte, because earlier builds derive credentials from the unshifted run.
  */
-function inspectDarwinHarnessOnly(file) {
+function inspectDarwinHarnessOnly(file, version) {
   const fd = fs.openSync(file, 'r'), hash = createHash('sha256');
   const chunk = Buffer.alloc(1024 * 1024), hits = new Map();
   const keep = DARWIN_HARNESS_ONLY_MARKER.length + DARWIN_HARNESS_WINDOW + 128;
@@ -194,7 +216,9 @@ function inspectDarwinHarnessOnly(file) {
           // In 3.4.38 arm64 the previous literal ends in a hex digit. The
           // first 94 bytes also satisfy the regex, but end one byte early.
           const suffix = region.slice(match.index);
-          const shifted = /^[a-f0-9]{65}[0-9]{10}[a-f0-9]{20}$/.test(suffix);
+          logDarwinHarnessOnlyText(version, region, match);
+          const shifted = allowsShiftedDarwinMaterial(version) &&
+            /^[a-f0-9]{65}[0-9]{10}[a-f0-9]{20}$/.test(suffix);
           const absolute = windowStart + start + match.index + Number(shifted);
           hits.set(absolute, shifted ? suffix.slice(1) : match[0]);
         }
@@ -284,6 +308,7 @@ export function readNativeCredentialProfile({ local = process.env.LOCALAPPDATA, 
   const identity = JSON.stringify([key, strict, cacheFile, layout.harness, harnessStat.size, harnessStat.mtimeMs,
     layout.legacy, legacyStat?.size, legacyStat?.mtimeMs]);
   if (cachedProfile?.identity === identity) return cachedProfile;
+  console.log(`Trae credential: resolving ${layout.platform} ${version} profile (${harnessStat.size} bytes)`);
   const intel = darwin && !legacyStat && (!build || build.intelHarness) && isIntelMachO(layout.harness);
   const legacy = legacyStat
     ? inspect(layout.legacy, darwin ? DARWIN_LEGACY_MARKER : SOURCE_MARKER, { before: 94 })
@@ -296,9 +321,10 @@ export function readNativeCredentialProfile({ local = process.env.LOCALAPPDATA, 
   } else if (intel) {
     harness = inspect(layout.harness, DARWIN_HARNESS_ONLY_MARKER, { before: 84, inlineAAD: DARWIN_X64_AAD_STACK_INITIALIZER });
   } else {
-    harness = inspectDarwinHarnessOnly(layout.harness);
+    harness = inspectDarwinHarnessOnly(layout.harness, version);
   }
   const digests = { harness: harness.digest, legacy: legacy?.digest ?? null };
+  console.log(`Trae credential: parsed ${layout.platform} ${version} harness ${harness.digest.slice(0, 12)}`);
   if (build && (digests.harness !== (intel ? build.intelHarness : build.harness) || digests.legacy !== build.legacy)) {
     throw new Error('trae_credential_build_unsupported');
   }

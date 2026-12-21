@@ -99,6 +99,30 @@ function windowsLibraries(root, { harnessOnly = false } = {}) {
 function writeProduct(app, product) {
   fs.writeFileSync(path.join(app, 'product.json'), JSON.stringify(product));
 }
+
+/**
+ * 创建 macOS harness-only 测试目录，返回应用目录、模块目录和库文件路径。
+ */
+function darwinHarnessOnlyApp(t, version) {
+  const home = tmp(t, 'trae-darwin-harness-only-');
+  const app = path.join(home, 'Applications/Trae CN.app/Contents/Resources/app');
+  const modules = path.join(app, 'modules/ai-agent');
+  fs.mkdirSync(modules, { recursive: true });
+  writeProduct(app, { appVersion: version, applicationName: 'trae-cn' });
+  return { home, app, modules, file: path.join(modules, 'libharness.dylib') };
+}
+
+/**
+ * 根据材料、AAD 和版本生成 harness-only 测试库内容。
+ */
+function darwinHarnessOnlyBytes(key, aad, salt, version) {
+  const leading = version === '3.4.38' ? 'a' : '';
+  return Buffer.from(`random too shortprefix${leading}${key}${aad}${salt}key too short`);
+}
+
+/**
+ * 从测试材料派生 AES 密钥和 AAD；可选择覆盖密钥十六进制文本。
+ */
 const derivedKey = (hex = MATERIAL.key) => {
   const key = Buffer.from(hex, 'hex'), salt = Buffer.from(MATERIAL.salt, 'hex');
   for (let i = 0; i < 8; i++) key[i] ^= salt[i];
@@ -439,21 +463,41 @@ test('a macOS harness-only build derives the credential run between both markers
 });
 
 test('macOS arm64 ignores an adjacent hex digit even when both alignments look valid', t => {
-  const home = tmp(t);
-  const app = path.join(home, 'Applications/Trae CN.app/Contents/Resources/app');
-  const modules = path.join(app, 'modules/ai-agent');
-  fs.mkdirSync(modules, { recursive: true });
-  writeProduct(app, { appVersion: '3.4.39', applicationName: 'trae-cn' });
-  const material = '1'.repeat(64) + MATERIAL.aad + MATERIAL.salt;
-  fs.writeFileSync(path.join(modules, 'libharness.dylib'), Buffer.concat([
+  const { home, app, file } = darwinHarnessOnlyApp(t, '3.4.39');
+  const key = 'a'.repeat(64);
+  const material = key + MATERIAL.aad + MATERIAL.salt;
+  fs.writeFileSync(file, Buffer.concat([
     Buffer.alloc(1024 * 1024 - 60), Buffer.from(`random too shortprefixf${material}key too short`),
   ]));
   const p = readNativeCredentialProfile({ platform: 'darwin', home });
-  const expected = derivedKey('1'.repeat(64));
+  const expected = derivedKey(key);
   assert.equal(decodeCredential(encodeCredential(LOCAL_TOKEN, expected), p), LOCAL_TOKEN);
   assert.equal(p.verified, false);
   writeProduct(app, { appVersion: '3.4.38', applicationName: 'trae-cn' });
   assert.throws(() => readNativeCredentialProfile({ platform: 'darwin', home }), /trae_credential_build_unsupported/);
+});
+
+test('macOS 3.4.33 preserves the unshifted credential run for cached credentials', t => {
+  const { home, file } = darwinHarnessOnlyApp(t, '3.4.33');
+  const bytes = darwinHarnessOnlyBytes(MATERIAL.key, MATERIAL.aad, MATERIAL.salt, '3.4.33');
+  fs.writeFileSync(file, bytes);
+  const cached = encodeCredential(LOCAL_TOKEN, derivedKey());
+  const profile = readNativeCredentialProfile({ platform: 'darwin', home });
+  assert.deepEqual(profile.key, derivedKey().key);
+  assert.deepEqual(profile.aad, derivedKey().aad);
+  assert.equal(decodeCredential(cached, profile), LOCAL_TOKEN);
+  assert.deepEqual(profile.digests, { harness: createHash('sha256').update(bytes).digest('hex'), legacy: null });
+});
+
+test('macOS 3.4.38 still selects the shifted credential run', t => {
+  const { home, file } = darwinHarnessOnlyApp(t, '3.4.39');
+  const bytes = darwinHarnessOnlyBytes(MATERIAL.key, MATERIAL.aad, MATERIAL.salt, '3.4.38');
+  fs.writeFileSync(file, bytes);
+  const profile = readNativeCredentialProfile({ platform: 'darwin', home });
+  const expected = derivedKey(`a${MATERIAL.key.slice(1)}`);
+  assert.deepEqual(profile.key, expected.key);
+  assert.deepEqual(profile.aad, expected.aad);
+  assert.equal(decodeCredential(encodeCredential(LOCAL_TOKEN, expected), profile), LOCAL_TOKEN);
 });
 
 test('macOS Intel uses the installed architecture and rejects ambiguous or unpinned bytes', t => {
