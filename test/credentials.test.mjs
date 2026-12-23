@@ -64,6 +64,28 @@ test('credential cache stays stable across syncs and regenerates for a profile c
   assert.equal(fs.readFileSync(file, 'utf8'), '{bad');
 });
 
+test('credential cache regenerates when the same profile selects invalid cached material', t => {
+  const file = path.join(tmp(t), 'credential.json');
+  const staleProfile = {
+    ...profile,
+    key: Buffer.alloc(32, 0x62),
+    aad: Buffer.from('stale-auth-data'),
+  };
+  const stale = encodeCredential(LOCAL_TOKEN, staleProfile);
+  fs.writeFileSync(file, JSON.stringify({ version: 1, profile: profile.id, ak: stale }));
+
+  const repaired = localCredential(file, { profile });
+  assert.notEqual(repaired, stale);
+  assert.equal(decodeCredential(repaired, profile), LOCAL_TOKEN);
+  assert.equal(decodeCredential(JSON.parse(fs.readFileSync(file, 'utf8')).ak, profile), LOCAL_TOKEN);
+
+  const wrongPlaintext = encodeCredential('not-the-local-token', profile);
+  fs.writeFileSync(file, JSON.stringify({ version: 1, profile: profile.id, ak: wrongPlaintext }));
+  const replaced = localCredential(file, { profile });
+  assert.notEqual(replaced, wrongPlaintext);
+  assert.equal(decodeCredential(replaced, profile), LOCAL_TOKEN);
+});
+
 // A native-library fixture lays out the exact marker and hex run the scanner
 // expects, but none of these bytes are a real client build.
 const keyHex = seed => seed.repeat(64).slice(0, 64).replace(/[^0-9a-f]/g, '0');

@@ -442,11 +442,30 @@ export function decodeCredential(value, profile) {
   } catch { throw new Error('trae_credential_invalid'); }
 }
 
+/**
+ * localCredential returns the encrypted local bridge token for the active
+ * credential profile. A cached value is reused only when it decrypts back to
+ * LOCAL_TOKEN; otherwise it is regenerated with the current profile because a
+ * parser correction may select different material while keeping the same
+ * harness digest and profile id.
+ */
 export function localCredential(file, { profile = readNativeCredentialProfile() } = {}) {
   let stored;
   try { stored = JSON.parse(fs.readFileSync(file, 'utf8')); }
   catch (error) { if (error.code !== 'ENOENT') throw new Error('trae_credential_cache_unreadable'); }
-  if (stored?.version === 1 && stored.profile === profile.id && decodeCredential(stored.ak, profile) === LOCAL_TOKEN) return stored.ak;
+  if (stored?.version === 1 && stored.profile === profile.id) {
+    try {
+      if (decodeCredential(stored.ak, profile) === LOCAL_TOKEN) {
+        console.log(`Trae credential: reusing cached bridge token for ${profile.id}`);
+        return stored.ak;
+      }
+      console.log(`Trae credential: cached bridge token mismatch for ${profile.id}; regenerating`);
+    } catch {
+      console.log(`Trae credential: cached bridge token invalid for ${profile.id}; regenerating`);
+    }
+  } else if (stored) {
+    console.log(`Trae credential: cached profile differs for ${profile.id}; regenerating`);
+  }
   const ak = encodeCredential(LOCAL_TOKEN, profile);
   if (decodeCredential(ak, profile) !== LOCAL_TOKEN) throw new Error('trae_credential_self_check_failed');
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
@@ -455,5 +474,6 @@ export function localCredential(file, { profile = readNativeCredentialProfile() 
     fs.writeFileSync(temporary, JSON.stringify({ version: 1, profile: profile.id, ak }, null, 2), { mode: 0o600, flag: 'wx' });
     fs.renameSync(temporary, file);
   } finally { fs.rmSync(temporary, { force: true }); }
+  console.log(`Trae credential: wrote bridge token for ${profile.id}`);
   return ak;
 }
