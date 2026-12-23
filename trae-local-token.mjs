@@ -69,6 +69,10 @@ const VERIFIED_BUILDS = {
     harness: 'bc6d4f8eaf8f84d7ddd20d151ce56aa7c696657396108381184d79727d82ab97',
     legacy: null,
   },
+  '3.4.42': {
+    harness: '3d1937bcb707c77db3f6a0940f7da0fedd3eeedf24303905f9ea1b8ee6dbd33d',
+    legacy: null,
+  },
   '3.4.20-darwin': {
     harness: '5fb006899278fc9541f1df966762372b413d5b799dab55cdb0dd89e535bfdb37',
     legacy: 'e819bda4c750dd4d42127ba853e8a2902f18159a876ce67daaab8c8834abbb67',

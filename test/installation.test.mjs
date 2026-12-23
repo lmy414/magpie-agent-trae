@@ -20,7 +20,7 @@ test('selects the verified channel for whitelisted Windows versions at any absol
   const { root, setVersion } = fixture(t);
   const app = path.join(root, 'Programs/Trae CN/resources/app');
   const win = { platform: 'win32', env: { LOCALAPPDATA: root }, queryRegistry: () => '' };
-  for (const version of ['3.4.18', '3.4.20', '3.4.24', '3.4.25', '3.4.28', '3.4.33', '3.4.37', '3.4.38']) {
+  for (const version of ['3.4.18', '3.4.20', '3.4.24', '3.4.25', '3.4.28', '3.4.33', '3.4.37', '3.4.38', '3.4.42']) {
     setVersion(app, { appVersion: version });
     assert.deepEqual(installation(win), { platform: 'win32', mode: 'native', trust: 'verified', app, version });
   }
