@@ -36,7 +36,7 @@ Image support, tool calls, and reasoning depend on the upstream model. Upstream 
 
 ## Compatibility and Dual-Channel Verification
 
-The plugin scans the installed Trae CN libraries read-only and encodes the local bridge token and empty SK with AES-256-GCM. Windows 3.4.33, 3.4.37 and 3.4.38 provide all encoding parameters in `harness.dll`. Older Windows builds also use `ai_agent.dll`. The plugin reads the encoding parameters at runtime.
+The plugin scans the installed Trae CN libraries read-only and encodes the local bridge token and empty SK with AES-256-GCM. Windows 3.4.33, 3.4.37, 3.4.38 and 3.4.42 provide all encoding parameters in `harness.dll`. Older Windows builds also use `ai_agent.dll`. The plugin reads the encoding parameters at runtime.
 
 Trae CN 3.4.32 and 3.4.38 on macOS require only `libharness.dylib`. The plugin detects the architecture of the installed Trae library. On older builds that include `libai_agent.dylib`, the plugin checks both libraries.
 
@@ -59,6 +59,7 @@ Credential verification has two channels. Both finish before anything is written
 | Windows 3.4.33 | 2.3.116726 | Harness SHA-256, agreement with the native encoder, local credential decryption, and a read-only account catalog query verified |
 | Windows 3.4.37 | 2.3.118797 | Verified harness SHA-256, empty catalog check, model picker and DeepSeek chat retry after listener recovery |
 | Windows 3.4.38 | 2.3.119685 | Verified harness SHA-256, account catalog and streaming DeepSeek chat |
+| Windows 3.4.42 | 2.3.122315 | Verified the single-DLL SHA-256; after this client updated on the machine, 0.4.7 verified the build and synced five catalog models. Automated tests cover the pinned-hash path in 0.4.8; the picker and chat were not retested on the machine |
 | macOS 3.4.20 | — | A reviewer verified model addition and removal, confirmed unchanged client files, and checked the app code signature |
 | macOS 3.4.28 | — | Both dylib SHA-256 hashes, credential derivation, catalog readback for four models, and one chat request verified |
 | macOS 3.4.32 | — | The plugin checks the SHA-256 hash of `libharness.dylib`. Automated tests cover single-library parsing and install detection in strict mode |
@@ -94,7 +95,7 @@ When `applicationName` exists and is not `trae-cn`, the client is treated as a n
 Install and sign in to Trae CN, configure a working model in Magpie, then install the plugin from GitHub Releases:
 
 ```sh
-magpie plugin add "github:lmy414/magpie-agent-trae#v0.4.7"
+magpie plugin add "github:lmy414/magpie-agent-trae#v0.4.8"
 ```
 
 ### Version check and manual upgrade
@@ -112,9 +113,9 @@ Set `MAGPIE_TRAE_NO_UPDATE_CHECK=1` or the `"updateCheck": false` plugin option 
 
 | Method | Command | Use |
 | --- | --- | --- |
-| GitHub Release | `magpie plugin add "github:lmy414/magpie-agent-trae#v0.4.7"` | Default; installs a published release tag |
+| GitHub Release | `magpie plugin add "github:lmy414/magpie-agent-trae#v0.4.8"` | Default; installs a published release tag |
 | Track main | `magpie plugin add "github:lmy414/magpie-agent-trae"` | Follows the `main` branch; works with `magpie plugin update` |
-| Offline | Download `magpie-agent-trae-0.4.7.tgz`, verify its SHA-256, extract it, then run `magpie plugin add .` from the `package` directory | No network access |
+| Offline | Download `magpie-agent-trae-0.4.8.tgz`, verify its SHA-256, extract it, then run `magpie plugin add .` from the `package` directory | No network access |
 
 The release page carries the `.tgz` and `SHA256SUMS.txt`: [Releases](https://github.com/lmy414/magpie-agent-trae/releases)
 
