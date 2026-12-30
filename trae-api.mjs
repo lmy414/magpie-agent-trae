@@ -7,6 +7,14 @@ import { resolveTraeLayout } from './trae-paths.mjs';
 
 export const ORIGIN = 'https://trae-api-cn.mchost.guru';
 export const FUNCTIONS = ['chat_v3', 'solo_work_lite', 'solo_agent', 'solo_agent_lite', 'solo_coder'];
+// chat_v3 carries the custom model catalog. The solo_* groups are optional
+// context: Trae CN 3.4.44+ answers 2001 "Config detail for function: <name>
+// not found" for the ones an account is no longer served (issue #20).
+const REQUIRED_FUNCTIONS = ['chat_v3'];
+function absentFunction(group) {
+  return typeof group.function === 'string' && !REQUIRED_FUNCTIONS.includes(group.function) && group.error_code === 2001 &&
+    /^Config detail for function: \S+ not found$/.test(String(group.error_message || ''));
+}
 
 /**
  * resolveOrigin gives the Trae endpoint the signed-in account talks to.
@@ -93,10 +101,20 @@ export class TraeAPI {
     const result = await this.call('batch_get_detail_param', { functions: FUNCTIONS, agent_type: '',
       current_config_info: { config_name: '', is_custom_model: false }, mode_type: 0, access_type: 0,
       ab_force_vids: '', ab_autotest_advanced_mode: 0, show_custom_model: true });
-    if (!Array.isArray(result.function_configs)) throw new Error('trae_catalog_unknown');
+    const groups = result.function_configs;
+    if (!Array.isArray(groups)) throw new Error('trae_catalog_unknown');
+    // The catalog must come back without an error from chat_v3 (or from at
+    // least one group on legacy responses that omit function names), so a
+    // response that failed every group can never read as an empty catalog.
+    const named = groups.filter(group => typeof group.function === 'string');
+    const catalogGroups = named.length ? named.filter(group => REQUIRED_FUNCTIONS.includes(group.function)) : groups;
+    if (!catalogGroups.some(group => !group.error_code)) throw new Error('trae_catalog_unknown');
     const entries = new Map();
-    for (const group of result.function_configs) {
-      if (group.error_code) throw new Error(`trae_catalog_${group.error_code}`);
+    for (const group of groups) {
+      if (group.error_code) {
+        if (absentFunction(group)) continue;
+        throw new Error(`trae_catalog_${group.error_code}`);
+      }
       for (const info of group.config_info_list || []) {
         for (const detail of info.model_detail_list || []) {
           const c = detail.custom_config;
