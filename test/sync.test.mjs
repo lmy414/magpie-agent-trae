@@ -413,6 +413,40 @@ test('native API rejects unknown catalog shape and per-function errors', async (
   }
 });
 
+test('native API reads the catalog when optional functions are no longer served', async () => {
+  const payload = { function_configs: [
+    { function: 'chat_v3', config_info_list: [{ config_name: 'fixture-one', display_config: { display_name: 'Fixture One · Magpie', multimodal: true },
+      model_detail_list: [{ model_name: 'fixture/one', provider: 'custom_openai_compatible', max_tokens: 16000, prompt_max_tokens: 128000,
+        custom_config: { custom_model_id: 42, ak: fixtureAK, base_url: 'http://127.0.0.1:3498/v1/chat/completions', status: true,
+          thinking_enable: 1, reasoning_param: { parameter: 'reasoning_effort', values: ['default', 'low', 'high'] } } }] }] },
+    { function: 'solo_work_lite', error_code: 2001, error_message: 'Config detail for function: solo_work_lite not found' },
+    { function: 'solo_agent', error_code: 2001, error_message: 'Config detail for function: solo_agent not found' },
+    { function: 'solo_agent_lite', error_code: 2001, error_message: 'Config detail for function: solo_agent_lite not found' },
+    { function: 'solo_coder', error_code: 2001, error_message: 'Config detail for function: solo_coder not found' },
+  ] };
+  const api = new TraeAPI({ account: 'fixture', headers: {} }, { request: async () => new Response(JSON.stringify(payload)) });
+  const entries = await api.list();
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].id, '42'); assert.equal(entries[0].model, 'fixture/one'); assert.equal(entries[0].ak, fixtureAK);
+  assert.equal(entries[0].baseURL, 'http://127.0.0.1:3498/v1/chat/completions'); assert.equal(entries[0].status, true);
+});
+
+test('native API keeps a missing chat_v3 and other catalog errors fatal', async () => {
+  const missingChat = { function: 'solo_agent', error_code: 2001, error_message: 'Config detail for function: solo_agent not found' };
+  const chat = { function: 'chat_v3', config_info_list: [] };
+  const cases = [
+    { function_configs: [missingChat] },
+    { function_configs: [{ function: 'chat_v3', error_code: 2001, error_message: 'Config detail for function: chat_v3 not found' }, missingChat] },
+    { function_configs: [chat, { function: 'solo_agent', error_code: 2001, error_message: 'upstream unavailable' }] },
+    { function_configs: [chat, { function: 'solo_agent', error_code: 5000, error_message: 'Config detail for function: solo_agent not found' }] },
+    { function_configs: [chat, { error_code: 2001, error_message: 'Config detail for function: solo_agent not found' }] },
+  ];
+  for (const payload of cases) {
+    const api = new TraeAPI({ account: 'fixture', headers: {} }, { request: async () => new Response(JSON.stringify(payload)) });
+    await assert.rejects(api.list(), /trae_catalog/);
+  }
+});
+
 test('session reads use the real client shape and reject expired or ambiguous identities', t => {
   const f = setup(t); const roaming = path.join(f.root, 'roaming'), local = path.join(f.root, 'local');
   const storage = path.join(roaming, 'Trae CN/User/globalStorage/storage.json');
