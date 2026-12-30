@@ -82,7 +82,8 @@ test('the probe output is parsed, and proxy credentials never reach the report',
 
 test('every reachable and unreachable situation maps to one diagnosis', () => {
   const bridge = { ok: true }, down = { ok: false };
-  const wsl = { available: true, networkingMode: 'mirrored' }, nat = { available: true, networkingMode: null };
+  const wsl = { available: true, configuredNetworkingMode: 'mirrored' };
+  const unset = { available: true, configuredNetworkingMode: null };
   const direct = { direct: { status: 200, bridge: true }, proxied: { status: 200, bridge: true, skipped: false }, tool: 'curl' };
   const proxied = { direct: { status: 200, bridge: true }, proxied: { status: 502, bridge: false, skipped: false }, tool: 'curl' };
   const blocked = { direct: { status: 0, bridge: false }, proxied: { status: 0, bridge: false, skipped: false }, tool: 'curl' };
@@ -92,21 +93,30 @@ test('every reachable and unreachable situation maps to one diagnosis', () => {
   assert.equal(diagnose({ bridge, wsl, probe: { ...direct, tool: 'none' } }), 'probe_unavailable');
   assert.equal(diagnose({ bridge, wsl, probe: direct }), 'loopback_ok');
   assert.equal(diagnose({ bridge, wsl, probe: { ...direct, proxied: { status: null, bridge: false, skipped: true } } }), 'loopback_ok');
-  assert.equal(diagnose({ bridge, wsl, probe: proxied }), 'proxy_intercepts_loopback');
-  assert.equal(diagnose({ bridge, wsl, probe: blocked }), 'loopback_blocked');
-  assert.equal(diagnose({ bridge, wsl: nat, probe: blocked }), 'nat_loopback_unreachable');
+  assert.equal(diagnose({ bridge, wsl, probe: proxied }), 'proxy_env_request_failed');
+  assert.equal(diagnose({ bridge, wsl, probe: blocked }), 'loopback_unreachable');
   // A 200 that is not the bridge is never read as reachable.
-  assert.equal(diagnose({ bridge, wsl, probe: { ...blocked, direct: { status: 200, bridge: false } } }), 'loopback_blocked');
+  assert.equal(diagnose({ bridge, wsl, probe: { ...blocked, direct: { status: 200, bridge: false } } }), 'loopback_unreachable');
+  // The configured networking mode never changes the diagnosis: it is context,
+  // not a measurement of the mode in effect.
+  for (const mode of ['mirrored', 'nat', 'consomme', null, 'unknown-value']) {
+    const context = { available: true, configuredNetworkingMode: mode };
+    assert.equal(diagnose({ bridge, wsl: context, probe: blocked }), 'loopback_unreachable');
+    assert.equal(diagnose({ bridge, wsl: context, probe: proxied }), 'proxy_env_request_failed');
+    assert.equal(diagnose({ bridge, wsl: context, probe: direct }), 'loopback_ok');
+  }
+  assert.equal(unset.configuredNetworkingMode, null);
 });
 
-test('a mirrored distribution that reaches the bridge directly is reported as usable', async t => {
+test('a distribution that reaches the bridge on both probes is reported as usable', async t => {
   const root = home(t, '[wsl2]\nnetworkingMode=mirrored\n');
   const { impl, calls } = wslExec({ list: 'Ubuntu\r\n', sh: probeOutput() });
   const report = await checkWslAccess({ platform: 'win32', port: 3498, home: root, fetchImpl: health(), execFileImpl: impl });
   assert.equal(report.diagnosis, 'loopback_ok');
   assert.equal(report.ok, true);
   assert.equal(report.bridge.version, '0.4.8');
-  assert.equal(report.wsl.networkingMode, 'mirrored');
+  assert.equal(report.wsl.configuredNetworkingMode, 'mirrored');
+  assert.equal(report.wsl.configuredLocalhostForwarding, null);
   assert.equal(report.wsl.distro, 'Ubuntu');
   assert.deepEqual(calls.map(call => call.file), ['wsl.exe', 'wsl.exe']);
   assert.deepEqual(calls[0].args, ['-l', '-q']);
@@ -120,26 +130,64 @@ test('a mirrored distribution that reaches the bridge directly is reported as us
   assert.match(report.guidanceEn, /127\.0\.0\.1/);
 });
 
-test('a proxy that takes loopback traffic is separated from a network that cannot reach it', async t => {
+test('the two probes are compared, and an unreachable loopback is not explained by configuration', async t => {
   const proxied = home(t, '[wsl2]\nnetworkingMode=mirrored\n');
   const proxy = wslExec({ list: 'Ubuntu\r\n', sh: probeOutput({ proxied_status: '502', proxied_bridge: '0', http_proxy: 'http://127.0.0.1:7890' }) });
   const viaProxy = await checkWslAccess({ platform: 'win32', port: 3498, home: proxied, fetchImpl: health(), execFileImpl: proxy.impl });
-  assert.equal(viaProxy.diagnosis, 'proxy_intercepts_loopback');
+  assert.equal(viaProxy.diagnosis, 'proxy_env_request_failed');
   assert.equal(viaProxy.ok, false);
   assert.match(viaProxy.guidance, /no_proxy/);
+  assert.match(viaProxy.guidanceEn, /no_proxy/);
   assert.equal(viaProxy.probe.proxy.http, 'http://127.0.0.1:7890');
 
-  const natHome = home(t, '[wsl2]\nlocalhostForwarding=true\n');
-  const nat = wslExec({ list: 'Ubuntu\r\n', sh: probeOutput({ direct_status: '000', direct_bridge: '0', proxied_status: '000', proxied_bridge: '0' }) });
-  const unreachable = await checkWslAccess({ platform: 'win32', port: 3498, home: natHome, fetchImpl: health(), execFileImpl: nat.impl });
-  assert.equal(unreachable.diagnosis, 'nat_loopback_unreachable');
-  assert.match(unreachable.guidance, /mirrored/);
-  assert.match(unreachable.guidanceEn, /mirrored/);
+  const unsetHome = home(t, '[wsl2]\nlocalhostForwarding=true\n');
+  const unset = wslExec({ list: 'Ubuntu\r\n', sh: probeOutput({ direct_status: '000', direct_bridge: '0', proxied_status: '000', proxied_bridge: '0' }) });
+  const unreachable = await checkWslAccess({ platform: 'win32', port: 3498, home: unsetHome, fetchImpl: health(), execFileImpl: unset.impl });
+  assert.equal(unreachable.diagnosis, 'loopback_unreachable');
+  assert.equal(unreachable.wsl.configuredNetworkingMode, null);
+  assert.equal(unreachable.wsl.configuredLocalhostForwarding, true);
+  // The guidance points at the documented setting and the shutdown cost, and
+  // never claims which component is at fault.
+  for (const text of [unreachable.guidance, unreachable.guidanceEn]) {
+    assert.match(text, /networkingMode=mirrored/);
+    assert.match(text, /22H2/);
+    assert.match(text, /wsl --shutdown/);
+    assert.doesNotMatch(text, /--networking-mode/);
+    assert.doesNotMatch(text, /23H2/);
+    assert.doesNotMatch(text, /2\.0\.5/);
+  }
 
   const mirroredHome = home(t, '[wsl2]\nnetworkingMode=mirrored\n');
   const mirrored = wslExec({ list: 'Ubuntu\r\n', sh: probeOutput({ direct_status: '000', direct_bridge: '0', proxied_status: '000', proxied_bridge: '0' }) });
   const blocked = await checkWslAccess({ platform: 'win32', port: 3498, home: mirroredHome, fetchImpl: health(), execFileImpl: mirrored.impl });
-  assert.equal(blocked.diagnosis, 'loopback_blocked');
+  // The same measured result as above: the configured mode does not change it.
+  assert.equal(blocked.diagnosis, 'loopback_unreachable');
+  assert.equal(blocked.wsl.configuredNetworkingMode, 'mirrored');
+});
+
+test('every guidance and note stays free of unverified commands, versions and error-page claims', async t => {
+  const seen = [];
+  for (const overrides of [{}, { proxied_status: '502', proxied_bridge: '0' },
+    { direct_status: '000', direct_bridge: '0', proxied_status: '000', proxied_bridge: '0' }]) {
+    const root = home(t);
+    const { impl } = wslExec({ list: 'Ubuntu\r\n', sh: probeOutput(overrides) });
+    const report = await checkWslAccess({ platform: 'win32', port: 3498, home: root, fetchImpl: health(), execFileImpl: impl });
+    seen.push(report.guidance, report.guidanceEn, ...report.notes, ...report.notesEn);
+  }
+  assert.ok(seen.length >= 12);
+  for (const text of seen) {
+    assert.doesNotMatch(text, /--networking-mode/);
+    assert.doesNotMatch(text, /23H2/);
+    assert.doesNotMatch(text, /2\.0\.5/);
+    assert.doesNotMatch(text, /说明请求没有到达桥接|never reached the bridge/);
+  }
+  const all = seen.join('\n');
+  assert.match(all, /received 和 lastInbound|received and lastInbound/);
+  assert.match(all, /networkingMode=mirrored/);
+  assert.match(all, /22H2/);
+  assert.match(all, /wsl --shutdown/);
+  assert.match(all, /保存所有 WSL 工作|save all WSL work/);
+  assert.match(all, /configuredNetworkingMode/);
 });
 
 test('a distribution without curl or wget falls back to bash once', async t => {

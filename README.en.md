@@ -95,7 +95,7 @@ When `applicationName` exists and is not `trae-cn`, the client is treated as a n
 Install and sign in to Trae CN, configure a working model in Magpie, then install the plugin from GitHub Releases:
 
 ```sh
-magpie plugin add "github:lmy414/magpie-agent-trae#v0.4.9"
+magpie plugin add "github:lmy414/magpie-agent-trae#v0.4.10"
 ```
 
 ### Version check and manual upgrade
@@ -113,9 +113,9 @@ Set `MAGPIE_TRAE_NO_UPDATE_CHECK=1` or the `"updateCheck": false` plugin option 
 
 | Method | Command | Use |
 | --- | --- | --- |
-| GitHub Release | `magpie plugin add "github:lmy414/magpie-agent-trae#v0.4.9"` | Default; installs a published release tag |
+| GitHub Release | `magpie plugin add "github:lmy414/magpie-agent-trae#v0.4.10"` | Default; installs a published release tag |
 | Track main | `magpie plugin add "github:lmy414/magpie-agent-trae"` | Follows the `main` branch; works with `magpie plugin update` |
-| Offline | Download `magpie-agent-trae-0.4.9.tgz`, verify its SHA-256, extract it, then run `magpie plugin add .` from the `package` directory | No network access |
+| Offline | Download `magpie-agent-trae-0.4.10.tgz`, verify its SHA-256, extract it, then run `magpie plugin add .` from the `package` directory | No network access |
 
 The release page carries the `.tgz` and `SHA256SUMS.txt`: [Releases](https://github.com/lmy414/magpie-agent-trae/releases)
 
@@ -163,17 +163,27 @@ The sync process records each pending write before calling the API, then verifie
 
 ## Accessing the bridge from WSL
 
-The bridge listens on `127.0.0.1` only, accepts loopback clients only, and requires the local bridge marker. The plugin does not open LAN or public access for this and does not change the firewall.
+The bridge listens on `127.0.0.1` only, accepts loopback clients only, and requires the local bridge marker. The plugin does not open LAN or public access for this and does not change the firewall. Inside WSL use `http://127.0.0.1:3498/v1/chat/completions`.
 
-- **Mirrored networking (recommended)**: when WSL shares the Windows loopback, use `http://127.0.0.1:3498/v1/chat/completions` directly inside WSL. Enable it with `wsl --networking-mode mirrored`, or set `networkingMode=mirrored` under `[wsl2]` in `%USERPROFILE%\.wslconfig`, then run `wsl --shutdown`. It needs WSL 2.0.5 or newer on Windows 11 23H2 or newer.
-- **NAT networking**: inside WSL, `127.0.0.1` is WSL itself and cannot reach the bridge on Windows. Switch to mirrored networking.
-- **Proxies**: with `http_proxy` / `https_proxy` set inside WSL, a request can be taken by the proxy. List `127.0.0.1` explicitly in `no_proxy` (curl does not match wildcards such as `127.*`), or disable the proxy for that client.
-- **504 / 502**: when the response comes from a proxy or CDN (for example `volc-dcdn`), the request never reached the bridge.
+**Compare these two commands inside WSL first**
+
+```sh
+curl --noproxy '*' http://127.0.0.1:3498/health
+curl http://127.0.0.1:3498/health
+```
+
+- When the first returns the bridge health state and the second times out or errors, add `127.0.0.1` and `localhost` to the client's proxy exceptions. With curl write them explicitly in `no_proxy` and keep the existing entries; on the machine we measured, curl 8.18 did not skip the proxy for `127.*`. On Windows 11 22H2 and higher, `autoProxy` also brings the Windows proxy information into WSL.
+- When both fail, first confirm that `/health` on the same address answers on Windows; if Windows is fine, check the configured WSL networking mode.
+- When both work but a chat still returns 504, check the proxy settings of the client that starts the chat and the upstream service. An error page such as `volc-dcdn` cannot show where the request timed out; whether the request reached the bridge must be checked with `received` and `lastInbound` in the bridge `/health`.
 - **Do not switch to a LAN address**: the bridge does not listen on a LAN address and rejects non-loopback clients, so such a request times out or is refused.
 
-Run `magpie-trae wsl-check` for a read-only diagnosis. It reads the local `/health` and `%USERPROFILE%\.wslconfig`, probes `/health` once inside WSL bypassing the proxy and once honouring it, and prints a `diagnosis` with guidance. It writes no file and changes no network or firewall setting; the exit code is 1 unless the `diagnosis` is `loopback_ok`.
+**Mirrored networking**
 
-`diagnosis` values: `loopback_ok`, `proxy_intercepts_loopback`, `nat_loopback_unreachable`, `loopback_blocked`, `bridge_down`, `wsl_unavailable`, `probe_failed`, `probe_unavailable`.
+Per the [Microsoft documentation](https://learn.microsoft.com/windows/wsl/networking), on Windows 11 22H2 and higher you can set `networkingMode=mirrored` under `[wsl2]` in `%USERPROFILE%\.wslconfig`. The change may only take effect after restarting WSL: save all WSL work first, then run `wsl --shutdown` in PowerShell, which immediately terminates all running distributions and the WSL 2 virtual machine, and reopen WSL to retest. `localhostForwarding` is ignored in mirrored mode.
+
+Run `magpie-trae wsl-check` for a read-only diagnosis. It reads the local `/health` and `%USERPROFILE%\.wslconfig`, probes `/health` inside WSL once with the proxy environment variables bypassed and once honouring them, and prints a `diagnosis` with guidance. It writes no file and changes no network or firewall setting; the exit code is 1 unless the `diagnosis` is `loopback_ok`.
+
+The `diagnosis` follows measured results only: `loopback_ok`, `proxy_env_request_failed`, `loopback_unreachable`, `bridge_down`, `wsl_unavailable`, `probe_failed`, `probe_unavailable`. `wsl.configuredNetworkingMode` in the report is only the value read from `.wslconfig`; it is not a measurement of the networking mode in effect, and a missing or unknown value is never used to decide what is wrong.
 
 Trae itself runs on Windows, so the synced endpoint stays `http://127.0.0.1:<port>/v1/chat/completions` and needs no change.
 
