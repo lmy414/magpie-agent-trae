@@ -102,7 +102,7 @@ test('every reachable and unreachable situation maps to one diagnosis', () => {
 test('a mirrored distribution that reaches the bridge directly is reported as usable', async t => {
   const root = home(t, '[wsl2]\nnetworkingMode=mirrored\n');
   const { impl, calls } = wslExec({ list: 'Ubuntu\r\n', sh: probeOutput() });
-  const report = await checkWslAccess({ port: 3498, home: root, fetchImpl: health(), execFileImpl: impl });
+  const report = await checkWslAccess({ platform: 'win32', port: 3498, home: root, fetchImpl: health(), execFileImpl: impl });
   assert.equal(report.diagnosis, 'loopback_ok');
   assert.equal(report.ok, true);
   assert.equal(report.bridge.version, '0.4.8');
@@ -123,7 +123,7 @@ test('a mirrored distribution that reaches the bridge directly is reported as us
 test('a proxy that takes loopback traffic is separated from a network that cannot reach it', async t => {
   const proxied = home(t, '[wsl2]\nnetworkingMode=mirrored\n');
   const proxy = wslExec({ list: 'Ubuntu\r\n', sh: probeOutput({ proxied_status: '502', proxied_bridge: '0', http_proxy: 'http://127.0.0.1:7890' }) });
-  const viaProxy = await checkWslAccess({ port: 3498, home: proxied, fetchImpl: health(), execFileImpl: proxy.impl });
+  const viaProxy = await checkWslAccess({ platform: 'win32', port: 3498, home: proxied, fetchImpl: health(), execFileImpl: proxy.impl });
   assert.equal(viaProxy.diagnosis, 'proxy_intercepts_loopback');
   assert.equal(viaProxy.ok, false);
   assert.match(viaProxy.guidance, /no_proxy/);
@@ -131,14 +131,14 @@ test('a proxy that takes loopback traffic is separated from a network that canno
 
   const natHome = home(t, '[wsl2]\nlocalhostForwarding=true\n');
   const nat = wslExec({ list: 'Ubuntu\r\n', sh: probeOutput({ direct_status: '000', direct_bridge: '0', proxied_status: '000', proxied_bridge: '0' }) });
-  const unreachable = await checkWslAccess({ port: 3498, home: natHome, fetchImpl: health(), execFileImpl: nat.impl });
+  const unreachable = await checkWslAccess({ platform: 'win32', port: 3498, home: natHome, fetchImpl: health(), execFileImpl: nat.impl });
   assert.equal(unreachable.diagnosis, 'nat_loopback_unreachable');
   assert.match(unreachable.guidance, /mirrored/);
   assert.match(unreachable.guidanceEn, /mirrored/);
 
   const mirroredHome = home(t, '[wsl2]\nnetworkingMode=mirrored\n');
   const mirrored = wslExec({ list: 'Ubuntu\r\n', sh: probeOutput({ direct_status: '000', direct_bridge: '0', proxied_status: '000', proxied_bridge: '0' }) });
-  const blocked = await checkWslAccess({ port: 3498, home: mirroredHome, fetchImpl: health(), execFileImpl: mirrored.impl });
+  const blocked = await checkWslAccess({ platform: 'win32', port: 3498, home: mirroredHome, fetchImpl: health(), execFileImpl: mirrored.impl });
   assert.equal(blocked.diagnosis, 'loopback_blocked');
 });
 
@@ -147,7 +147,7 @@ test('a distribution without curl or wget falls back to bash once', async t => {
   const { impl, calls } = wslExec({ list: 'Ubuntu\r\n',
     sh: probeOutput({ tool: 'none', direct_status: '000', direct_bridge: '0', proxied_status: 'skipped', proxied_bridge: '0' }),
     bash: probeOutput({ tool: 'bash', direct_status: '200', direct_bridge: '1', proxied_status: 'skipped', proxied_bridge: '0' }) });
-  const report = await checkWslAccess({ port: 3498, home: root, fetchImpl: health(), execFileImpl: impl });
+  const report = await checkWslAccess({ platform: 'win32', port: 3498, home: root, fetchImpl: health(), execFileImpl: impl });
   assert.equal(report.probe.tool, 'bash');
   assert.equal(report.diagnosis, 'loopback_ok');
   assert.deepEqual(calls.map(call => call.args[3]), [undefined, 'sh', 'bash']);
@@ -156,28 +156,28 @@ test('a distribution without curl or wget falls back to bash once', async t => {
 test('a stopped bridge, a missing distribution and a failed probe are reported without guessing', async t => {
   const root = home(t);
   const down = wslExec({ list: 'Ubuntu\r\n', sh: probeOutput() });
-  const bridgeDown = await checkWslAccess({ port: 3498, home: root,
+  const bridgeDown = await checkWslAccess({ platform: 'win32', port: 3498, home: root,
     fetchImpl: async () => { throw new Error('ECONNREFUSED'); }, execFileImpl: down.impl });
   assert.equal(bridgeDown.diagnosis, 'bridge_down');
   assert.equal(bridgeDown.bridge.state, 'unreachable');
 
   const foreign = wslExec({ list: 'Ubuntu\r\n', sh: probeOutput() });
-  const notBridge = await checkWslAccess({ port: 3498, home: root,
+  const notBridge = await checkWslAccess({ platform: 'win32', port: 3498, home: root,
     fetchImpl: health({ name: 'something-else' }), execFileImpl: foreign.impl });
   assert.equal(notBridge.diagnosis, 'bridge_down');
   assert.equal(notBridge.bridge.state, 'not_trae_bridge');
 
   const empty = wslExec({ list: '' });
-  const noDistro = await checkWslAccess({ port: 3498, home: root, fetchImpl: health(), execFileImpl: empty.impl });
+  const noDistro = await checkWslAccess({ platform: 'win32', port: 3498, home: root, fetchImpl: health(), execFileImpl: empty.impl });
   assert.equal(noDistro.diagnosis, 'wsl_unavailable');
   assert.deepEqual(empty.calls.length, 1);
 
   const broken = wslExec({ list: 'Ubuntu\r\n', sh: new Error('distribution failed to start') });
-  const probeFailed = await checkWslAccess({ port: 3498, home: root, fetchImpl: health(), execFileImpl: broken.impl });
+  const probeFailed = await checkWslAccess({ platform: 'win32', port: 3498, home: root, fetchImpl: health(), execFileImpl: broken.impl });
   assert.equal(probeFailed.diagnosis, 'probe_failed');
 
   const missingWsl = wslExec({ list: new Error('wsl.exe not found') });
-  const noWsl = await checkWslAccess({ port: 3498, home: root, fetchImpl: health(), execFileImpl: missingWsl.impl });
+  const noWsl = await checkWslAccess({ platform: 'win32', port: 3498, home: root, fetchImpl: health(), execFileImpl: missingWsl.impl });
   assert.equal(noWsl.diagnosis, 'wsl_unavailable');
 });
 
@@ -189,6 +189,6 @@ test('the check never runs WSL on a platform that has none', async t => {
   assert.equal(called, false);
   assert.equal(report.diagnosis, 'wsl_unavailable');
   assert.equal(report.probe, null);
-  await assert.rejects(() => checkWslAccess({ port: 0, home: root, fetchImpl: health(), execFileImpl: async () => ({ stdout: '' }) }),
+  await assert.rejects(() => checkWslAccess({ platform: 'win32', port: 0, home: root, fetchImpl: health(), execFileImpl: async () => ({ stdout: '' }) }),
     /invalid_bridge_port/);
 });
