@@ -2,9 +2,14 @@
 //
 // Nothing here changes the host, the distribution or the firewall: it reads the
 // bridge /health endpoint, the .wslconfig file and one probe inside WSL. The
-// bridge keeps listening on 127.0.0.1 only, so a WSL client can reach it only
-// when the distribution shares the Windows loopback (mirrored networking) and
-// when no proxy sends the request somewhere else.
+// bridge keeps listening on 127.0.0.1 only, keeps its local authentication and
+// rejects non-loopback clients.
+//
+// Every conclusion below comes from a measurement: the Windows-side /health
+// read and two probes inside WSL (one bypassing the proxy environment
+// variables, one honouring them). The networking mode read from .wslconfig is
+// reported as configured context only; it is never used to decide what is
+// wrong, because a configured value is not a measurement of the effective mode.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -39,9 +44,10 @@ export function parseDistros(text = '') {
 }
 
 // The probe runs inside the distribution. It only performs GET /health against
-// the loopback bridge, twice: once bypassing any proxy, once the way a client
-// that honours http_proxy would send it. The port is validated before it is
-// interpolated, and no other caller-controlled text reaches the shell.
+// the loopback bridge, twice: once with the proxy environment variables
+// bypassed, once the way a client that honours http_proxy/https_proxy/no_proxy
+// would send it. The port is validated before it is interpolated, and no other
+// caller-controlled text reaches the shell.
 export function probeScript(port) {
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('invalid_bridge_port');
   return `P=${port}
@@ -106,13 +112,19 @@ export function parseProbe(stdout = '') {
   };
 }
 
+/**
+ * diagnose decides only from measurements. `wsl.configuredNetworkingMode` is
+ * deliberately not an input: a value read from .wslconfig does not show which
+ * mode is in effect, and an absent value does not prove NAT is running.
+ */
 export function diagnose({ bridge, wsl, probe }) {
   if (!bridge?.ok) return 'bridge_down';
   if (!wsl?.available) return 'wsl_unavailable';
   if (!probe) return 'probe_failed';
   if (probe.tool === 'none') return 'probe_unavailable';
-  if (probe.direct.bridge) return probe.proxied.skipped || probe.proxied.bridge ? 'loopback_ok' : 'proxy_intercepts_loopback';
-  return wsl.networkingMode === 'mirrored' ? 'loopback_blocked' : 'nat_loopback_unreachable';
+  if (!probe.direct.bridge) return 'loopback_unreachable';
+  if (probe.proxied.skipped || probe.proxied.bridge) return 'loopback_ok';
+  return 'proxy_env_request_failed';
 }
 
 const GUIDANCE = {
@@ -133,32 +145,30 @@ const GUIDANCE = {
     en: 'The distribution has no curl, wget or usable bash. Install curl or wget and retry.',
   },
   loopback_ok: {
-    zh: 'WSL 可以直接访问桥接。请让客户端使用 http://127.0.0.1:<端口>，不要改成局域网地址。',
-    en: 'WSL reaches the bridge directly. Point the client at http://127.0.0.1:<port> and do not switch to a LAN address.',
+    zh: 'WSL 内的两次探测都拿到了桥接响应。请让客户端使用 http://127.0.0.1:<端口>，不要改成局域网地址：桥接只监听 127.0.0.1 并拒绝非回环客户端。',
+    en: 'Both probes inside WSL got a bridge response. Point the client at http://127.0.0.1:<port> and do not switch to a LAN address: the bridge listens on 127.0.0.1 only and rejects non-loopback clients.',
   },
-  proxy_intercepts_loopback: {
-    zh: '直连正常，但遵循 http_proxy 的请求失败：代理把 127.0.0.1 也接走了。把 127.0.0.1 明确写进 no_proxy（curl 不识别 127.* 这类通配），或在客户端禁用代理。',
-    en: 'The direct probe works but a request that honours http_proxy fails: the proxy also takes 127.0.0.1. List 127.0.0.1 explicitly in no_proxy (curl does not match wildcards such as 127.*), or disable the proxy for that client.',
+  proxy_env_request_failed: {
+    zh: '绕过代理环境变量的探测拿到了桥接响应，遵循 http_proxy/https_proxy/no_proxy 的探测没有拿到。请在客户端的代理例外里加入 127.0.0.1 和 localhost；使用 curl 时请显式写入 no_proxy 并保留原有条目（本机实测 curl 8.18 没有按 127.* 跳过代理）。本诊断不判断是哪一段代理链路造成的。',
+    en: 'The probe that bypasses the proxy environment variables got a bridge response; the probe that honours http_proxy/https_proxy/no_proxy did not. Add 127.0.0.1 and localhost to the client proxy exceptions; with curl write them explicitly in no_proxy and keep the existing entries (on the machine we measured, curl 8.18 did not skip the proxy for 127.*). This check does not decide which hop of the proxy path is responsible.',
   },
-  loopback_blocked: {
-    zh: '.wslconfig 已声明 mirrored，但回环仍不可达。执行 wsl --shutdown 后重试，并确认 WSL 不低于 2.0.5、Windows 为 11 23H2 及以上。',
-    en: '.wslconfig declares mirrored networking but loopback is still unreachable. Run wsl --shutdown and retry, and confirm WSL 2.0.5 or newer on Windows 11 23H2 or newer.',
-  },
-  nat_loopback_unreachable: {
-    zh: 'WSL 使用 NAT 网络，访问不到 Windows 的 127.0.0.1。请改用镜像网络：wsl --networking-mode mirrored，或在 %USERPROFILE%\\.wslconfig 的 [wsl2] 写入 networkingMode=mirrored 后执行 wsl --shutdown。不要改成局域网地址：桥接只监听 127.0.0.1 并拒绝非回环客户端，插件不会为此开放局域网或修改防火墙。',
-    en: 'WSL uses NAT networking and cannot reach the Windows loopback. Switch to mirrored networking with wsl --networking-mode mirrored, or set networkingMode=mirrored under [wsl2] in %USERPROFILE%\\.wslconfig and run wsl --shutdown. Do not switch to a LAN address: the bridge listens on 127.0.0.1 only and rejects non-loopback clients, and the plugin will not open the LAN or change the firewall for it.',
+  loopback_unreachable: {
+    zh: 'Windows 上的桥接健康检查正常，但 WSL 内绕过代理的探测没有拿到桥接响应。这一条只说明探测结果，不能据此判断是网络模式、防火墙还是其他原因。可核对：Windows 上同一地址的 /health 是否仍然正常；WSL 的网络模式配置。按微软文档，Windows 11 22H2 及以上可在 %USERPROFILE%\\.wslconfig 的 [wsl2] 段设置 networkingMode=mirrored；改动可能需要先保存所有 WSL 工作，再在 PowerShell 执行 wsl --shutdown（它会终止所有正在运行的发行版和 WSL 2 虚拟机）后重新打开 WSL 才生效。不要改成局域网地址：桥接只监听 127.0.0.1 并拒绝非回环客户端，插件不会为此开放局域网或修改防火墙。',
+    en: 'The bridge health check on Windows is fine, but the probe inside WSL that bypasses the proxy did not get a bridge response. That is the measured result only; it does not show whether the networking mode, a firewall or something else is responsible. Check that /health on the same address is still fine on Windows, and check the configured WSL networking mode. Per the Microsoft documentation, on Windows 11 22H2 and higher you can set networkingMode=mirrored under [wsl2] in %USERPROFILE%\\.wslconfig; the change may only take effect after you save all WSL work and run wsl --shutdown in PowerShell, which terminates all running distributions and the WSL 2 virtual machine, and then reopen WSL. Do not switch to a LAN address: the bridge listens on 127.0.0.1 only and rejects non-loopback clients, and the plugin will not open the LAN or change the firewall for it.',
   },
 };
 
 const NOTES = {
   zh: [
     '桥接只监听 127.0.0.1，只接受本机回环客户端，并要求本地桥接标记；诊断不会改变这一点。',
-    '看到 504（例如 volc-dcdn）或 502 且响应来自代理或 CDN，说明请求没有到达桥接。',
+    'wsl.configuredNetworkingMode 只是从 .wslconfig 读到的配置值，不是对当前生效网络模式的测量。',
+    '响应来自代理或 CDN（例如 504 或 502 的错误页）只能说明该响应由中间环节产生；请求是否到达桥接，请用桥接 /health 里的 received 和 lastInbound 核对，不要仅凭错误页下结论。',
     '诊断只读取 /health、.wslconfig 和 WSL 内的探测结果，不写任何文件，不修改防火墙或网络配置。',
   ],
   en: [
     'The bridge listens on 127.0.0.1 only, accepts loopback clients only and requires the local bridge marker; the check does not change that.',
-    'A 504 (for example volc-dcdn) or a 502 that comes from a proxy or CDN means the request never reached the bridge.',
+    'wsl.configuredNetworkingMode is only the value read from .wslconfig; it is not a measurement of the networking mode in effect.',
+    'A response that comes from a proxy or CDN (for example a 504 or 502 error page) only shows that the intermediary produced it; whether the request reached the bridge must be checked with received and lastInbound in the bridge /health, not inferred from an error page.',
     'The check only reads /health, .wslconfig and a probe inside WSL. It writes no file and changes no firewall or network setting.',
   ],
 };
@@ -177,12 +187,14 @@ export async function checkWslAccess({ port, platform = process.platform, home =
     } else bridge.state = 'not_trae_bridge';
   } catch { /* The bridge is not answering. */ }
 
-  const wsl = { available: false, distros: [], networkingMode: null, localhostForwarding: null, distro: null };
+  const wsl = { available: false, distros: [], configuredNetworkingMode: null, configuredLocalhostForwarding: null, distro: null };
   let probe = null;
   if (platform === 'win32') {
     let config = '';
     try { config = fs.readFileSync(path.join(home, '.wslconfig'), 'utf8'); } catch { /* The file is optional. */ }
-    Object.assign(wsl, parseWslConfig(config));
+    const parsed = parseWslConfig(config);
+    wsl.configuredNetworkingMode = parsed.networkingMode;
+    wsl.configuredLocalhostForwarding = parsed.localhostForwarding;
     try {
       const { stdout } = await execFileImpl('wsl.exe', ['-l', '-q'], { windowsHide: true, timeout: 15000, encoding: 'utf8' });
       wsl.distros = parseDistros(stdout);
