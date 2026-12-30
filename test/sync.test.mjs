@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { syncModels, syncPaths, modelRequest, startModelSync, write } from '../sync.mjs';
+import { syncModels, syncPaths, modelRequest, startModelSync, write, resetJournal } from '../sync.mjs';
 import { TraeAPI, readSession } from '../trae-api.mjs';
 import { encodeCredential, decodeCredential } from '../trae-local-token.mjs';
 import { LOCAL_TOKEN } from '../bridge.mjs';
@@ -342,6 +342,96 @@ test('lost update response is recovered rather than mistaken for a manual edit',
   const f = setup(t); await f.sync(); f.write([{ ...models[0], context: 256000 }, models[1]]);
   f.api.failAfter = 'update_custom_model'; await assert.rejects(f.sync(), /lost_response/);
   const result = await f.sync(); assert.deepEqual(result.warnings, []);
+  assert.equal(f.api.entries[0].detail.model_hyper_params.prompt_max_tokens, 256000);
+});
+
+test('an interrupted update whose target left the catalog recovers and re-provisions the model', async t => {
+  const f = setup(t); await f.sync();
+  const id = f.api.entries[0].id;
+  f.write([{ ...models[0], context: 256000 }, models[1]]);
+  f.api.failAfter = 'update_custom_model'; await assert.rejects(f.sync(), /lost_response/);
+  assert.equal(f.state().pending.kind, 'update');
+  // The entry the interrupted update targeted is removed in Trae afterwards.
+  f.api.entries = f.api.entries.filter(entry => entry.id !== id);
+
+  const result = await f.sync();
+  assert.equal(result.state, 'synced');
+  assert.deepEqual(result.warnings, [{ model: models[0].id, code: 'pending_model_missing_in_trae' }]);
+  assert.equal(f.state().pending, null);
+  assert.equal(f.api.entries.length, 2);
+  const recreated = f.api.entries.find(entry => entry.model === models[0].id);
+  assert.notEqual(recreated.id, id);
+  assert.equal(recreated.detail.model_hyper_params.prompt_max_tokens, 256000);
+  // The recovery is idempotent: a further pass writes nothing.
+  const writes = f.api.writes.length;
+  const repeated = await f.sync();
+  assert.equal(f.api.writes.length, writes);
+  assert.deepEqual(repeated.warnings, []);
+});
+
+test('an interrupted update is still replayed when a fresh catalog read finds its target', async t => {
+  const f = setup(t); await f.sync();
+  f.write([{ ...models[0], context: 256000 }, models[1]]);
+  f.api.failAfter = 'update_custom_model'; await assert.rejects(f.sync(), /lost_response/);
+  const id = f.api.entries[0].id;
+  // The first read of the next pass omits the target; only the confirmation
+  // read is authoritative, so a stale catalog never ends a managed entry.
+  const stale = copy(f.api.entries).filter(entry => entry.id !== id);
+  const list = f.api.list.bind(f.api);
+  let first = true;
+  f.api.list = async () => { if (first) { first = false; return stale; } return list(); };
+
+  const result = await f.sync();
+  assert.deepEqual(result.warnings, []);
+  assert.equal(f.state().pending, null);
+  assert.deepEqual(f.api.entries.map(entry => entry.id), [id, f.api.entries[1].id]);
+  assert.equal(f.api.entries[0].detail.model_hyper_params.prompt_max_tokens, 256000);
+});
+
+test('a journaled update target removed while disconnected is dropped without touching it', async t => {
+  const f = setup(t); await f.sync();
+  const state = f.state(), managed = state.entries[models[0].id];
+  state.pending = { kind: 'update', model: models[0].id, before: copy(f.api.entries.find(entry => entry.id === managed.id)),
+    body: { id: Number(managed.id) }, credentialFormat: 2 };
+  fs.writeFileSync(f.paths.state, JSON.stringify(state));
+  f.api.entries = f.api.entries.filter(entry => entry.id !== managed.id);
+  fs.writeFileSync(f.paths.control, '{}');
+
+  const result = await f.sync();
+  assert.equal(result.state, 'disconnected');
+  assert.equal(f.state().pending, null);
+  assert.deepEqual(result.warnings, [{ model: models[0].id, code: 'pending_model_missing_in_trae' }]);
+  // The removed entry is never written to again and never recreated.
+  assert.deepEqual(f.api.writes.filter(w => Number(w.body?.id) === Number(managed.id)), []);
+  assert.deepEqual(f.api.entries.map(entry => entry.model), []);
+  assert.deepEqual(f.state().entries, {});
+});
+
+test('reset-journal clears an interrupted operation and keeps every journaled entry', async t => {
+  const f = setup(t); await f.sync();
+  const ids = f.api.entries.map(entry => entry.id);
+  f.write([{ ...models[0], context: 256000 }, models[1]]);
+  const call = f.api.call.bind(f.api);
+  f.api.call = async () => { throw new Error('offline'); };
+  await assert.rejects(f.sync(), /offline/);
+  f.api.call = call;
+  const before = f.state();
+  assert.equal(before.pending.kind, 'update');
+
+  const result = resetJournal({ paths: f.paths });
+  assert.equal(result.state, 'archived');
+  assert.deepEqual(result.clearedPending, [result.archive]);
+  const archived = JSON.parse(fs.readFileSync(result.archive, 'utf8'));
+  assert.equal(archived.pending, null);
+  assert.deepEqual(archived.entries, before.entries);
+  assert.equal(fs.existsSync(f.paths.state), false);
+  assert.equal(JSON.parse(fs.readFileSync(f.paths.status, 'utf8')).code, 'journal_reset');
+
+  const synced = await f.sync();
+  assert.equal(synced.state, 'synced');
+  assert.deepEqual(synced.warnings, []);
+  assert.equal(f.state().pending, null);
+  assert.deepEqual(f.api.entries.map(entry => entry.id), ids);
   assert.equal(f.api.entries[0].detail.model_hyper_params.prompt_max_tokens, 256000);
 });
 

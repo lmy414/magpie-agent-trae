@@ -31,6 +31,9 @@ if (command === 'setup') {
     if (result.state === 'archived') {
       console.log(`已将当前同步日志归档到 ${result.archive}，账号 ${result.account} 的回滚记录已保留。重新启用 Trae 接入后会按当前登录账号开始新的同步。`);
     } else console.log('当前没有活动同步日志，已清除卡住的同步状态。');
+    if (result.clearedPending?.length) {
+      console.log(`已清除 ${result.clearedPending.length} 个卡住的待完成操作记录；模型条目保持不变，下次同步会按目录重新核对。`);
+    }
     console.log(JSON.stringify(result, null, 2));
   } catch (error) {
     console.error(`reset-journal_failed: ${error.message}`);
