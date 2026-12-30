@@ -161,6 +161,22 @@ TraeWork 仍由 Trae 云端编排会话。模型请求通过 Trae 原生反向�
 
 每次写入前先记录待完成操作，调用接口后回读确认。若响应丢失，下次同步先查询目录，再决定是否重试。若待完成操作的目标条目已不在目录中，插件会再读取一次目录确认，然后只丢弃这条日志记录并继续同步，不发起任何删除或覆盖。移除模型或断开时，只处理当前账号日志记录的模型。用户在 Trae 中改过的条目会保留，并报告 `model_edited_in_trae`。账号变化时，插件先把旧账号的日志原子归档为 `managed-models.<accountHash>.json`，再加载新账号自己的归档日志或创建空日志。新账号会正常同步，断开时即使新账号没有日志也会进入 `disconnected`，绝不会把旧账号的 ID、条目或快照用于新账号。日后切回旧账号且仍处于断开状态时，插件会自动恢复该账号的归档日志并撤回孤儿条目，完成后清理归档。
 
+## 从 WSL 访问桥接
+
+桥接只监听 `127.0.0.1`，只接受本机回环客户端，并要求本地桥接标记。插件不会为此开放局域网或公网访问，也不会修改防火墙。
+
+- **镜像网络（推荐）**：WSL 与 Windows 共享回环时，WSL 内直接使用 `http://127.0.0.1:3498/v1/chat/completions`。启用方式：`wsl --networking-mode mirrored`，或在 `%USERPROFILE%\.wslconfig` 的 `[wsl2]` 写入 `networkingMode=mirrored`，然后执行 `wsl --shutdown`。需要 WSL 2.0.5 及以上、Windows 11 23H2 及以上。
+- **NAT 网络**：WSL 内的 `127.0.0.1` 指向 WSL 自己，访问不到 Windows 上的桥接。请改用镜像网络。
+- **代理**：WSL 里设置了 `http_proxy` / `https_proxy` 时，请求可能被代理接走。请把 `127.0.0.1` 明确写进 `no_proxy`（curl 不识别 `127.*` 这类通配），或在客户端禁用代理。
+- **504 / 502**：响应来自代理或 CDN（例如 `volc-dcdn`）时，说明请求没有到达桥接。
+- **不要改成局域网地址**：桥接不监听局域网地址，并拒绝非回环客户端；这类请求会超时或被拒绝。
+
+运行 `magpie-trae wsl-check` 做只读诊断。它读取本机 `/health` 和 `%USERPROFILE%\.wslconfig`，在 WSL 内分别以绕过代理和遵循代理的方式探测一次 `/health`，输出 `diagnosis` 与处理建议。命令不写任何文件，不修改网络或防火墙设置；`diagnosis` 不是 `loopback_ok` 时退出码为 1。
+
+`diagnosis` 取值：`loopback_ok`、`proxy_intercepts_loopback`、`nat_loopback_unreachable`、`loopback_blocked`、`bridge_down`、`wsl_unavailable`、`probe_failed`、`probe_unavailable`。
+
+Trae 运行在 Windows 上，同步写入的地址保持 `http://127.0.0.1:<端口>/v1/chat/completions`，不需要改动。
+
 ## 配置与环境变量
 
 插件选项写在 Magpie 的插件配置中，环境变量在启动 Magpie 的环境中设置。选项优先于环境变量。
@@ -204,6 +220,7 @@ macOS 上还可以用 `TRAE_CN_APP_ROOT` 指向应用资源目录。
 | `magpie-trae setup` | 显示平台、版本、模式、`trust` 通道，以及手动接入所需的 URL 和本地令牌 |
 | `magpie-trae update [--check]` | 检查 GitHub Releases；不加 `--check` 时交给 `magpie plugin add` 安装最新 Release |
 | `magpie-trae serve` | 只启动桥接，不启用原生同步，用于排查 |
+| `magpie-trae wsl-check` | 只读诊断 WSL 能否访问本机桥接，输出 `diagnosis` 与处理建议 |
 | `magpie-trae restore-client` | 仅清理 0.3.x 在 Windows 上留下的客户端加载语句 |
 | `magpie-trae reset-journal` | 将当前活动日志归档为账号隔离备份，清除所有日志里卡住的 `pending` 记录（保留模型条目），并让下次同步按目录重新核对 |
 

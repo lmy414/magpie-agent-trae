@@ -4,6 +4,7 @@ import { restoreLegacyClientRefresh } from './legacy-client-refresh.mjs';
 import { installation } from './installation.mjs';
 import { runManualUpdate } from './updater.mjs';
 import { resetJournal } from './sync.mjs';
+import { checkWslAccess } from './wsl.mjs';
 
 const command = process.argv[2] || 'status';
 const port = Number(process.env.MAGPIE_TRAE_PORT || DEFAULT_PORT);
@@ -39,6 +40,17 @@ if (command === 'setup') {
     console.error(`reset-journal_failed: ${error.message}`);
     process.exitCode = 1;
   }
+} else if (command === 'wsl-check') {
+  try {
+    const report = await checkWslAccess({ port });
+    console.log(JSON.stringify({ bridge: report.bridge, wsl: report.wsl, probe: report.probe, diagnosis: report.diagnosis }, null, 2));
+    console.log(report.guidance);
+    for (const note of report.notes) console.log(note);
+    if (!report.ok) process.exitCode = 1;
+  } catch (error) {
+    console.error(`wsl_check_failed: ${error.message}`);
+    process.exitCode = 1;
+  }
 } else if (command === 'serve') {
   const bridge = createBridge({ port, nativeSync: false });
   await bridge.listen();
@@ -68,4 +80,4 @@ if (command === 'setup') {
     else console.error(`Trae bridge at ${address} is not answering. Keep Magpie running and enable this plugin.`);
     process.exitCode = 1;
   }
-} else { console.error('Usage: magpie-trae status|models|setup|update|serve|restore-client|reset-journal'); process.exitCode = 1; }
+} else { console.error('Usage: magpie-trae status|models|setup|update|serve|restore-client|reset-journal|wsl-check'); process.exitCode = 1; }

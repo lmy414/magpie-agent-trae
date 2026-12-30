@@ -22,6 +22,7 @@
     "trae-local-token.mjs",
     "restore.mjs",
     "legacy-client-refresh.mjs",
+    "wsl.mjs",
     "vendor",
     "THIRD_PARTY.md",
     "README.en.md"

@@ -161,6 +161,22 @@ The sync process checks the connection configuration every 5 seconds. While the 
 
 The sync process records each pending write before calling the API, then verifies it with a readback. If a response is lost, the next sync queries the catalog before deciding whether to retry. If the entry a pending operation targeted is no longer in the catalog, the plugin confirms with a second catalog read, then drops only that journal record and continues, without issuing any delete or overwrite. On model removal or disconnect it acts only on entries journaled for the current account. It preserves user-edited entries and reports `model_edited_in_trae`. When the account changes, it atomically archives the old account journal as `managed-models.<accountHash>.json`, then loads that account's own archive or starts an empty journal. The new account syncs normally, and disconnecting with no journal for the new account reaches `disconnected` without using an old account's IDs, entries, or snapshots. If the old account is selected again while disconnected, the plugin restores that account's archive, withdraws orphaned entries, and removes the archive after cleanup.
 
+## Accessing the bridge from WSL
+
+The bridge listens on `127.0.0.1` only, accepts loopback clients only, and requires the local bridge marker. The plugin does not open LAN or public access for this and does not change the firewall.
+
+- **Mirrored networking (recommended)**: when WSL shares the Windows loopback, use `http://127.0.0.1:3498/v1/chat/completions` directly inside WSL. Enable it with `wsl --networking-mode mirrored`, or set `networkingMode=mirrored` under `[wsl2]` in `%USERPROFILE%\.wslconfig`, then run `wsl --shutdown`. It needs WSL 2.0.5 or newer on Windows 11 23H2 or newer.
+- **NAT networking**: inside WSL, `127.0.0.1` is WSL itself and cannot reach the bridge on Windows. Switch to mirrored networking.
+- **Proxies**: with `http_proxy` / `https_proxy` set inside WSL, a request can be taken by the proxy. List `127.0.0.1` explicitly in `no_proxy` (curl does not match wildcards such as `127.*`), or disable the proxy for that client.
+- **504 / 502**: when the response comes from a proxy or CDN (for example `volc-dcdn`), the request never reached the bridge.
+- **Do not switch to a LAN address**: the bridge does not listen on a LAN address and rejects non-loopback clients, so such a request times out or is refused.
+
+Run `magpie-trae wsl-check` for a read-only diagnosis. It reads the local `/health` and `%USERPROFILE%\.wslconfig`, probes `/health` once inside WSL bypassing the proxy and once honouring it, and prints a `diagnosis` with guidance. It writes no file and changes no network or firewall setting; the exit code is 1 unless the `diagnosis` is `loopback_ok`.
+
+`diagnosis` values: `loopback_ok`, `proxy_intercepts_loopback`, `nat_loopback_unreachable`, `loopback_blocked`, `bridge_down`, `wsl_unavailable`, `probe_failed`, `probe_unavailable`.
+
+Trae itself runs on Windows, so the synced endpoint stays `http://127.0.0.1:<port>/v1/chat/completions` and needs no change.
+
 ## Configuration and Environment Variables
 
 Plugin options live in Magpie's plugin configuration; environment variables belong to the environment that starts Magpie. Options take precedence over environment variables.
@@ -204,6 +220,7 @@ Default options in `package.json`:
 | `magpie-trae setup` | Show platform, version, mode, `trust` channel, and the manual setup URL and token |
 | `magpie-trae update [--check]` | Check GitHub Releases; without `--check`, hand the latest release tag to `magpie plugin add` |
 | `magpie-trae serve` | Run only the bridge, without native sync, for troubleshooting |
+| `magpie-trae wsl-check` | Read-only check of whether WSL can reach the local bridge, with a `diagnosis` and guidance |
 | `magpie-trae restore-client` | Clean up only the 0.3.x Windows client loader |
 | `magpie-trae reset-journal` | Archive the active journal as an account-isolated backup, clear the stuck `pending` record in every journal (entries are kept), and let the next sync re-check against the catalog |
 
