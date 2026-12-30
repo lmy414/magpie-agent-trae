@@ -159,7 +159,7 @@ The bridge listens on `127.0.0.1:3498` by default and accepts only local request
 
 The sync process checks the connection configuration every 5 seconds. While the configuration stays the same it rechecks the Trae account catalog every 60 seconds. API requests and readback take additional time, so the check interval is not the sync duration.
 
-The sync process records each pending write before calling the API, then verifies it with a readback. If a response is lost, the next sync queries the catalog before deciding whether to retry. On model removal or disconnect it acts only on entries journaled for the current account. It preserves user-edited entries and reports `model_edited_in_trae`. When the account changes, it atomically archives the old account journal as `managed-models.<accountHash>.json`, then loads that account's own archive or starts an empty journal. The new account syncs normally, and disconnecting with no journal for the new account reaches `disconnected` without using an old account's IDs, entries, or snapshots. If the old account is selected again while disconnected, the plugin restores that account's archive, withdraws orphaned entries, and removes the archive after cleanup.
+The sync process records each pending write before calling the API, then verifies it with a readback. If a response is lost, the next sync queries the catalog before deciding whether to retry. If the entry a pending operation targeted is no longer in the catalog, the plugin confirms with a second catalog read, then drops only that journal record and continues, without issuing any delete or overwrite. On model removal or disconnect it acts only on entries journaled for the current account. It preserves user-edited entries and reports `model_edited_in_trae`. When the account changes, it atomically archives the old account journal as `managed-models.<accountHash>.json`, then loads that account's own archive or starts an empty journal. The new account syncs normally, and disconnecting with no journal for the new account reaches `disconnected` without using an old account's IDs, entries, or snapshots. If the old account is selected again while disconnected, the plugin restores that account's archive, withdraws orphaned entries, and removes the archive after cleanup.
 
 ## Configuration and Environment Variables
 
@@ -205,7 +205,7 @@ Default options in `package.json`:
 | `magpie-trae update [--check]` | Check GitHub Releases; without `--check`, hand the latest release tag to `magpie plugin add` |
 | `magpie-trae serve` | Run only the bridge, without native sync, for troubleshooting |
 | `magpie-trae restore-client` | Clean up only the 0.3.x Windows client loader |
-| `magpie-trae reset-journal` | Archive the active journal as an account-isolated backup, clear a stuck sync state, and start from an empty active journal |
+| `magpie-trae reset-journal` | Archive the active journal as an account-isolated backup, clear the stuck `pending` record in every journal (entries are kept), and let the next sync re-check against the catalog |
 
 `update` prints JSON. `action` is one of `checked`, `up_to_date`, `updated`, `failed`, or `error`. Only `failed` and `error` set exit code 1. A failed install includes a `hint` you can run by hand.
 
@@ -245,6 +245,7 @@ The state directory is `0700` and files are `0600`.
 | `sync_account_invalid` | The session or journal account is not a 64-character lowercase hexadecimal hash | The plugin refuses cloud reads and writes. Inspect the journal and use `magpie-trae reset-journal` |
 | `sync_journal_account_mismatch` | The archive filename and journal account hash differ | The plugin refuses the archive. Repair or move the anomalous file, then retry |
 | `trae_journal_scope_changed` | The enterprise tenant or API origin changed | Return to the original scope to finish withdrawal, or disconnect before reconnecting |
+| `pending_model_missing_in_trae` | The entry an interrupted update targeted is no longer in the account catalog (earlier releases stayed stuck on `trae_pending_model_missing`) | The plugin drops only that journal record and re-evaluates it: a model that is still wanted is written again, and no delete or overwrite is issued |
 
 For issue reports, share the plugin and Trae versions, error codes, and status information with credentials removed. Connection and recovery files may contain credentials; do not upload them.
 
@@ -252,7 +253,7 @@ For issue reports, share the plugin and Trae versions, error codes, and status i
 
 - Manual setup: disable Trae in Magpie, remove unwanted manual entries under **Settings → Models** in Trae, then uninstall the plugin.
 - Native sync: disable Trae in Magpie, wait for the sync status to become `disconnected`, then uninstall. Keep the active journal and all `managed-models.<accountHash>.json` archives until rollback finishes.
-- If an account switch leaves sync stuck, run `magpie-trae reset-journal`. It archives the active journal and clears the `pending` status. The next sync starts a new active journal for the signed-in account.
+- If an account switch leaves sync stuck, run `magpie-trae reset-journal`. It archives the active journal and clears the stuck `pending` record in the active journal and in every account archive; journaled entries are kept, and the next sync re-checks against the signed-in account and its catalog. When the entry an interrupted update targeted was deleted in Trae, sync now drops that record and continues on its own, so no manual cleanup is needed.
 - Roll back a version: `magpie plugin add "github:lmy414/magpie-agent-trae#v0.4.1"`, or use the matching `.tgz`.
 
 ### Legacy 0.3.x cleanup

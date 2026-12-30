@@ -134,9 +134,22 @@ export function resetJournal({ paths = syncPaths() } = {}) {
       account = journalAccount(state);
       archive = archiveActiveJournal(paths, state);
     }
+    // The documented recovery clears the interrupted operation only. Journaled
+    // entries stay, so a later disconnect can still withdraw or restore them;
+    // the next sync re-derives everything from the catalog read.
+    const clearedPending = [];
+    for (const file of journalFiles(paths)) {
+      const journal = read(file, null);
+      if (!journal?.pending) continue;
+      if (journalAccount(journal) !== path.basename(file).split('.')[1]) throw new Error('sync_journal_account_mismatch');
+      journal.pending = null;
+      write(file, journal);
+      clearedPending.push(file);
+    }
     const updatedAt = new Date().toISOString();
     write(paths.status, { state: 'disconnected', models: 0, code: 'journal_reset', updatedAt });
-    return { state: archive ? 'archived' : 'not_found', ...(account ? { account } : {}), ...(archive ? { archive } : {}), updatedAt };
+    return { state: archive ? 'archived' : 'not_found', ...(account ? { account } : {}), ...(archive ? { archive } : {}),
+      clearedPending, updatedAt };
   } finally { unlock(); }
 }
 
@@ -287,24 +300,42 @@ export async function syncModels({ paths = syncPaths(), app, port = 3498,
     }
     if (state.pending?.kind === 'update') {
       const pending = state.pending;
-      const entry = remote.find(e => e.id === String(pending.body.id));
-      if (!entry) throw new Error('trae_pending_model_missing');
-      const expected = pending.body;
-      const expectedAK = expected.ak ?? pending.before.ak;
-      const target = { ...expected, ak: expectedAK };
-      const applied = desiredMatches(entry, target, expected.status);
-      if (!applied && fingerprint(entry) !== fingerprint(pending.before)) throw new Error('trae_pending_model_edited');
-      // SK is not returned by the catalog. Replay a lost format-repair response
-      // even when the visible metadata already matches; the write is idempotent.
-      if (!applied || pending.credentialFormat === CREDENTIAL_FORMAT) { await api.call('update_custom_model', expected); await refresh(list => list.some(e => e.id === entry.id && desiredMatches(e, target, expected.status))); }
-      const current = remote.find(e => e.id === entry.id);
-      if (!current || !desiredMatches(current, target, expected.status)) throw new Error('trae_model_update_unverified');
-      if (state.entries[pending.model]) {
-        state.entries[pending.model].last = fingerprint(current);
-        if (pending.credentialFormat) state.entries[pending.model].credentialFormat = pending.credentialFormat;
+      let entry = remote.find(e => e.id === String(pending.body.id));
+      if (!entry) {
+        // Confirm with a fresh catalog read before concluding the target is
+        // gone: a partially replicated catalog must never end a managed entry.
+        remote = await api.list();
+        entry = remote.find(e => e.id === String(pending.body.id));
       }
-      if (pending.release) delete state.entries[pending.model];
-      state.pending = null; save();
+      if (!entry) {
+        // The entry an interrupted update targeted is no longer in the account
+        // catalog, so nothing was applied and nothing can be replayed, restored
+        // or withdrawn. Only the journal record is dropped here; no cloud write
+        // is made, and the normal pass below decides whether a still-desired
+        // model is provisioned again.
+        warnings.push({ model: pending.model, code: 'pending_model_missing_in_trae' });
+        console.log(`Trae model sync: journaled update target ${pending.body.id} is gone from the catalog; ` +
+          'the entry is dropped and re-evaluated');
+        delete state.entries[pending.model];
+        state.pending = null; save();
+      } else {
+        const expected = pending.body;
+        const expectedAK = expected.ak ?? pending.before.ak;
+        const target = { ...expected, ak: expectedAK };
+        const applied = desiredMatches(entry, target, expected.status);
+        if (!applied && fingerprint(entry) !== fingerprint(pending.before)) throw new Error('trae_pending_model_edited');
+        // SK is not returned by the catalog. Replay a lost format-repair response
+        // even when the visible metadata already matches; the write is idempotent.
+        if (!applied || pending.credentialFormat === CREDENTIAL_FORMAT) { await api.call('update_custom_model', expected); await refresh(list => list.some(e => e.id === entry.id && desiredMatches(e, target, expected.status))); }
+        const current = remote.find(e => e.id === entry.id);
+        if (!current || !desiredMatches(current, target, expected.status)) throw new Error('trae_model_update_unverified');
+        if (state.entries[pending.model]) {
+          state.entries[pending.model].last = fingerprint(current);
+          if (pending.credentialFormat) state.entries[pending.model].credentialFormat = pending.credentialFormat;
+        }
+        if (pending.release) delete state.entries[pending.model];
+        state.pending = null; save();
+      }
     }
     if (state.pending?.kind === 'delete') {
       const pending = state.pending;
