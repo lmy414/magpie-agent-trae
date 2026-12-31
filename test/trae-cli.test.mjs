@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { detectTraeCli, findTraeCliBinary, escapeTomlString, renderManagedModels, mergeManagedModels,
-  syncTraeCliModels, startTraeCliSync, MANAGED_MODEL_START, MANAGED_MODEL_END } from '../trae-cli.mjs';
+  syncTraeCliModels, syncTraeCli, startTraeCliSync, magpieLibraryPath, selectLibraryMcp, renderManagedMcp,
+  mergeManagedMcp, MANAGED_MODEL_START, MANAGED_MODEL_END, MANAGED_MCP_START, MANAGED_MCP_END } from '../trae-cli.mjs';
 import { createBridge } from '../bridge.mjs';
 import { syncPaths } from '../state-paths.mjs';
 
@@ -187,4 +188,114 @@ test('health reports the CLI sync status when cliSync is enabled', async t => {
   const health = await (await fetch(`http://127.0.0.1:${address.port}/health`)).json();
   assert.equal(health.sync.state, 'synced');
   assert.equal(health.sync.models, 2);
+});
+
+test('magpieLibraryPath honours an absolute XDG_CONFIG_HOME and falls back to home', () => {
+  assert.equal(magpieLibraryPath({ env: {}, home: '/home/u' }), path.join('/home/u', '.config', 'magpie', 'library.json'));
+  assert.equal(magpieLibraryPath({ env: { XDG_CONFIG_HOME: '/xdg' }, home: '/home/u' }),
+    path.join('/xdg', 'magpie', 'library.json'));
+  assert.equal(magpieLibraryPath({ env: { XDG_CONFIG_HOME: 'relative' }, home: '/home/u' }),
+    path.join('/home/u', '.config', 'magpie', 'library.json'));
+});
+
+test('selectLibraryMcp keeps trae entries and skips paused, foreign and invalid names', () => {
+  const library = { mcp: [
+    { name: 'local', transport: 'stdio', command: 'a', agents: ['trae-local'] },
+    { name: 'cli', transport: 'http', url: 'https://x', agents: ['trae-cli'] },
+    { name: 'paused', transport: 'stdio', command: 'a', agents: ['trae-local'], paused: ['trae-local'] },
+    { name: 'foreign', transport: 'stdio', command: 'a', agents: ['claude'] },
+    { name: 'bad name', transport: 'stdio', command: 'a', agents: ['trae-local'] },
+    { name: '', transport: 'stdio', command: 'a', agents: ['trae-local'] },
+  ] };
+  assert.deepEqual(selectLibraryMcp(library).map(entry => entry.name), ['local', 'cli']);
+  assert.deepEqual(selectLibraryMcp({}), []);
+});
+
+test('syncTraeCli renders stdio and http MCP servers and skips SSE', t => {
+  const f = setup(t);
+  const library = path.join(f.root, 'library.json');
+  fs.writeFileSync(library, JSON.stringify({ mcp: [
+    { name: 'fs', transport: 'stdio', command: 'npx', args: ['-y', 'server'],
+      env: { API_KEY: 'k"1', 'BAD KEY': 'x' }, agents: ['trae-local'] },
+    { name: 'remote', transport: 'http', url: 'https://example.com/mcp',
+      headers: { Authorization: 'Bearer x' }, agents: ['trae-cli'] },
+    { name: 'sse-one', transport: 'sse', url: 'https://example.com/sse', agents: ['trae-local'] },
+    { name: 'paused-one', transport: 'stdio', command: 'x', agents: ['trae-local'], paused: ['trae-local'] },
+    { name: 'other', transport: 'stdio', command: 'x', agents: ['claude'] },
+  ] }));
+  const result = syncTraeCli({ config: f.config, control: f.paths.control, status: f.paths.status, library });
+  assert.equal(result.state, 'synced');
+  assert.equal(result.models, 2);
+  assert.equal(result.mcp, 2);
+  const content = fs.readFileSync(f.config, 'utf8');
+  assert.ok(content.includes(MANAGED_MCP_START));
+  assert.ok(content.includes(MANAGED_MCP_END));
+  assert.match(content, /\[mcp_servers\.fs\]/);
+  assert.match(content, /command = "npx"/);
+  assert.match(content, /args = \["-y", "server"\]/);
+  assert.match(content, /\[mcp_servers\.fs\.env\]/);
+  assert.match(content, /API_KEY = "k\\"1"/);
+  assert.match(content, /"BAD KEY" = "x"/);
+  assert.match(content, /\[mcp_servers\.remote\]/);
+  assert.match(content, /url = "https:\/\/example\.com\/mcp"/);
+  assert.match(content, /\[mcp_servers\.remote\.http_headers\]/);
+  assert.match(content, /Authorization = "Bearer x"/);
+  assert.ok(!content.includes('sse-one'));
+  assert.ok(!content.includes('paused-one'));
+  assert.ok(!content.includes('other'));
+  const status = JSON.parse(fs.readFileSync(f.paths.status, 'utf8'));
+  assert.equal(status.mcp, 2);
+});
+
+test('syncTraeCli keeps user MCP entries, skips same-name servers and clears only its block on disconnect', t => {
+  const f = setup(t);
+  fs.mkdirSync(path.dirname(f.config), { recursive: true });
+  const user = '[mcp_servers.fs]\ncommand = "user-owned"\n';
+  fs.writeFileSync(f.config, user);
+  const library = path.join(f.root, 'library.json');
+  fs.writeFileSync(library, JSON.stringify({ mcp: [
+    { name: 'fs', transport: 'stdio', command: 'magpie-fs', agents: ['trae-local'] },
+    { name: 'remote', transport: 'http', url: 'https://example.com/mcp', agents: ['trae-local'] },
+  ] }));
+  const first = syncTraeCli({ config: f.config, control: f.paths.control, status: f.paths.status, library });
+  assert.equal(first.mcp, 1);
+  const content = fs.readFileSync(f.config, 'utf8');
+  assert.ok(content.startsWith(user));
+  assert.ok(!content.includes('magpie-fs'));
+  assert.match(content, /\[mcp_servers\.remote\]/);
+
+  f.writeConnection({ version: 2, gatewayKey: '', models });
+  const disconnected = syncTraeCli({ config: f.config, control: f.paths.control, status: f.paths.status, library });
+  assert.equal(disconnected.state, 'disconnected');
+  assert.equal(disconnected.mcp, 0);
+  assert.equal(fs.readFileSync(f.config, 'utf8'), user);
+});
+
+test('syncTraeCliModels leaves the MCP block untouched', t => {
+  const f = setup(t);
+  const library = path.join(f.root, 'library.json');
+  fs.writeFileSync(library, JSON.stringify({ mcp: [
+    { name: 'fs', transport: 'stdio', command: 'npx', agents: ['trae-local'] },
+  ] }));
+  syncTraeCli({ config: f.config, control: f.paths.control, status: f.paths.status, library });
+  const withMcp = fs.readFileSync(f.config, 'utf8');
+  const result = syncTraeCliModels({ config: f.config, control: f.paths.control, status: f.paths.status });
+  assert.equal(result.mcp, undefined);
+  assert.equal(fs.readFileSync(f.config, 'utf8'), withMcp);
+});
+
+test('mergeManagedMcp rejects incomplete markers and renderManagedMcp returns empty for no servers', () => {
+  assert.equal(renderManagedMcp([]), '');
+  assert.equal(renderManagedMcp([{ name: 'fs', transport: 'sse', url: 'https://x' }]), '');
+  assert.throws(() => mergeManagedMcp(`${MANAGED_MCP_START}\n[mcp_servers.fs]\n`, ''), /trae_cli_block_malformed/);
+  assert.throws(() => mergeManagedMcp(`${MANAGED_MCP_END}\n`, ''), /trae_cli_block_malformed/);
+});
+
+test('syncTraeCli reports an invalid library as a failure without writing', t => {
+  const f = setup(t);
+  const library = path.join(f.root, 'library.json');
+  fs.writeFileSync(library, '{invalid');
+  assert.throws(() => syncTraeCli({ config: f.config, control: f.paths.control, status: f.paths.status, library }),
+    /trae_cli_library_invalid/);
+  assert.equal(fs.existsSync(f.config), false);
 });

@@ -7,8 +7,12 @@ import { syncPaths } from './state-paths.mjs';
 
 export const MANAGED_MODEL_START = '# >>> magpie-trae managed models';
 export const MANAGED_MODEL_END = '# <<< magpie-trae managed models';
+export const MANAGED_MCP_START = '# >>> magpie-trae managed mcp';
+export const MANAGED_MCP_END = '# <<< magpie-trae managed mcp';
 const WINDOWS_RENAME_RETRIES = 5;
 const WINDOWS_RENAME_ERRORS = new Set(['EPERM', 'EBUSY', 'EACCES']);
+const MCP_AGENT_IDS = ['trae-local', 'trae-cli'];
+const MCP_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 
 /**
  * 判断路径是否为已存在的普通文件，并忽略访问错误。
@@ -52,6 +56,95 @@ export function detectTraeCli({ env = process.env, home = os.homedir(), platform
   const initialized = isFile(path.join(directory, 'version.json')) || isFile(path.join(directory, 'installation_id'));
   if (isFile(config) || initialized || binary) return { directory, config, ...(binary ? { binary } : {}) };
   return null;
+}
+
+/**
+ * 定位 Magpie 资源库文件 library.json 的位置。
+ * 遵循 Magpie 的配置目录规则：优先使用绝对路径的 XDG_CONFIG_HOME，否则使用 ~/.config/magpie。
+ */
+export function magpieLibraryPath({ env = process.env, home = os.homedir() } = {}) {
+  const xdg = typeof env.XDG_CONFIG_HOME === 'string' ? env.XDG_CONFIG_HOME : '';
+  const base = xdg && path.isAbsolute(xdg) ? xdg : path.join(home, '.config');
+  return path.join(base, 'magpie', 'library.json');
+}
+
+/**
+ * 从资源库条目中筛选需要下发给 Trae CLI 的 MCP 服务器。
+ * 仅选择 agents 包含 trae-local 或 trae-cli、名称合法、未被暂停且可渲染为 stdio 或 HTTP 的条目。
+ * 缺少可执行命令或地址、以及 Trae CLI 不支持的传输方式会被跳过，保证计数与实际写入一致。
+ */
+export function selectLibraryMcp(library) {
+  const entries = Array.isArray(library?.mcp) ? library.mcp : [];
+  return entries.filter(entry => {
+    if (!entry || typeof entry.name !== 'string' || !MCP_NAME_PATTERN.test(entry.name)) return false;
+    const agents = Array.isArray(entry.agents) ? entry.agents : [];
+    if (!agents.some(id => MCP_AGENT_IDS.includes(id))) return false;
+    const paused = Array.isArray(entry.paused) ? entry.paused : [];
+    if (paused.some(id => MCP_AGENT_IDS.includes(id))) return false;
+    const transport = typeof entry.transport === 'string' ? entry.transport : '';
+    if (transport === 'stdio' || (!transport && typeof entry.command === 'string')) {
+      return typeof entry.command === 'string' && entry.command.trim().length > 0;
+    }
+    if (transport === 'http' || (!transport && typeof entry.url === 'string')) {
+      return typeof entry.url === 'string' && entry.url.trim().length > 0;
+    }
+    return false;
+  });
+}
+
+/**
+ * 按 TOML 键规则输出键名。
+ * 仅对字母、数字、下划线和连字符组成的键使用裸键，其余键加引号转义。
+ */
+function tomlKey(key) {
+  return /^[A-Za-z0-9_-]+$/.test(key) ? key : `"${escapeTomlString(key)}"`;
+}
+
+/**
+ * 将单个资源库 MCP 服务器渲染为 Trae CLI 的 TOML 表。
+ * 支持 stdio 与 streamable HTTP；Trae CLI 不支持 SSE，因此跳过该传输方式。
+ */
+function renderMcpServer(entry) {
+  const lines = [`[mcp_servers.${entry.name}]`];
+  const stdio = entry.transport === 'stdio' || (!entry.transport && entry.command);
+  if (stdio) {
+    const command = typeof entry.command === 'string' ? entry.command.trim() : '';
+    if (!command) return '';
+    lines.push(`command = "${escapeTomlString(command)}"`);
+    const args = Array.isArray(entry.args) ? entry.args.filter(arg => typeof arg === 'string') : [];
+    if (args.length) lines.push(`args = [${args.map(arg => `"${escapeTomlString(arg)}"`).join(', ')}]`);
+    const env = entry.env && typeof entry.env === 'object'
+      ? Object.entries(entry.env).filter(([key, value]) => key && typeof value === 'string') : [];
+    if (env.length) {
+      lines.push('', `[mcp_servers.${entry.name}.env]`);
+      for (const [key, value] of env) lines.push(`${tomlKey(key)} = "${escapeTomlString(value)}"`);
+    }
+    return lines.join('\n');
+  }
+  const remote = entry.transport === 'http' || (!entry.transport && entry.url);
+  if (remote) {
+    const url = typeof entry.url === 'string' ? entry.url.trim() : '';
+    if (!url) return '';
+    lines.push(`url = "${escapeTomlString(url)}"`);
+    const headers = entry.headers && typeof entry.headers === 'object'
+      ? Object.entries(entry.headers).filter(([key, value]) => key && typeof value === 'string') : [];
+    if (headers.length) {
+      lines.push('', `[mcp_servers.${entry.name}.http_headers]`);
+      for (const [key, value] of headers) lines.push(`${tomlKey(key)} = "${escapeTomlString(value)}"`);
+    }
+    return lines.join('\n');
+  }
+  return '';
+}
+
+/**
+ * 生成当前资源库 MCP 列表对应的完整受管区块。
+ * 空列表返回空字符串，以便调用方移除旧区块。
+ */
+export function renderManagedMcp(servers) {
+  const entries = (Array.isArray(servers) ? servers : []).map(renderMcpServer).filter(Boolean);
+  if (!entries.length) return '';
+  return `${MANAGED_MCP_START}\n${entries.join('\n\n')}\n${MANAGED_MCP_END}\n`;
 }
 
 /**
@@ -138,9 +231,9 @@ export function renderManagedModels(models, options = {}) {
  * 替换或追加受管区块，同时保留用户自有 TOML 内容。
  * 标记不完整时抛出 trae_cli_block_malformed，避免破坏配置文件。
  */
-export function mergeManagedModels(content, block) {
-  const start = content.indexOf(MANAGED_MODEL_START);
-  const end = content.indexOf(MANAGED_MODEL_END);
+function replaceManagedBlock(content, startMarker, endMarker, block) {
+  const start = content.indexOf(startMarker);
+  const end = content.indexOf(endMarker);
   if (start === -1 && end === -1) {
     if (!block) return content;
     if (!content) return block;
@@ -148,10 +241,58 @@ export function mergeManagedModels(content, block) {
     return `${prefix}${block}`;
   }
   if (start === -1 || end < start) throw new Error('trae_cli_block_malformed');
-  let endIndex = end + MANAGED_MODEL_END.length;
+  let endIndex = end + endMarker.length;
   if (content[endIndex] === '\r') endIndex++;
   if (content[endIndex] === '\n') endIndex++;
   return `${content.slice(0, start)}${block}${content.slice(endIndex)}`;
+}
+
+/**
+ * 替换或追加模型受管区块，同时保留用户自有 TOML 内容。
+ * 标记不完整时抛出 trae_cli_block_malformed，避免破坏配置文件。
+ */
+export function mergeManagedModels(content, block) {
+  return replaceManagedBlock(content, MANAGED_MODEL_START, MANAGED_MODEL_END, block);
+}
+
+/**
+ * 替换或追加 MCP 受管区块，同时保留用户自有 TOML 内容。
+ * 标记不完整时抛出 trae_cli_block_malformed，避免破坏配置文件。
+ */
+export function mergeManagedMcp(content, block) {
+  return replaceManagedBlock(content, MANAGED_MCP_START, MANAGED_MCP_END, block);
+}
+
+/**
+ * 移除文本中所有受管区块，得到用户自有配置。
+ * 供冲突检测使用，不写回文件。
+ */
+function stripManagedBlocks(content) {
+  let text = content;
+  for (const [startMarker, endMarker] of [[MANAGED_MODEL_START, MANAGED_MODEL_END], [MANAGED_MCP_START, MANAGED_MCP_END]]) {
+    const start = text.indexOf(startMarker);
+    const end = text.indexOf(endMarker);
+    if (start === -1 || end < start) continue;
+    let endIndex = end + endMarker.length;
+    if (text[endIndex] === '\r') endIndex++;
+    if (text[endIndex] === '\n') endIndex++;
+    text = `${text.slice(0, start)}${text.slice(endIndex)}`;
+  }
+  return text;
+}
+
+/**
+ * 提取用户自有配置中已定义的 MCP 服务器名称。
+ * 用于跳过同名条目，避免受管区块与用户配置重复定义 TOML 表。
+ */
+function userOwnedMcpNames(content) {
+  const names = new Set();
+  const pattern = /^\s*\[\s*mcp_servers\s*\.\s*(?:"((?:[^"\\]|\\.)*)"|([A-Za-z0-9_-]+))(?:\s*\.\s*[^\]]+)?\s*\]/gm;
+  for (const match of stripManagedBlocks(content).matchAll(pattern)) {
+    const name = match[1] !== undefined ? match[1].replace(/\\(.)/g, '$1') : match[2];
+    if (name) names.add(name);
+  }
+  return names;
 }
 
 /**
@@ -224,6 +365,23 @@ function readControl(file) {
 }
 
 /**
+ * 读取 Magpie 资源库文件。
+ * 文件缺失时返回空资源库，非法 JSON 抛出 trae_cli_library_invalid。
+ */
+function readLibrary(file) {
+  let text;
+  try { text = fs.readFileSync(file, 'utf8'); }
+  catch (error) {
+    if (error.code === 'ENOENT') return { mcp: [] };
+    const failure = new Error('trae_cli_library_unreadable');
+    failure.cause = error;
+    throw failure;
+  }
+  try { return JSON.parse(text); }
+  catch { throw new Error('trae_cli_library_invalid'); }
+}
+
+/**
  * 读取当前同步状态；文件缺失或损坏时返回 null。
  * 该结果仅用于判断是否需要重写状态文件。
  */
@@ -240,10 +398,11 @@ function writeStatus(file, status) {
 }
 
 /**
- * 将 Magpie 当前连接配置的模型同步到 traecli.toml。
+ * 将 Magpie 当前连接配置的模型与资源库 MCP 同步到 traecli.toml。
  * 连接有效时写入或更新受管区块；断开时仅移除受管区块并更新状态。
+ * 未提供 library 路径时只同步模型，不触碰 MCP 受管区块。
  */
-export function syncTraeCliModels({ config, control, status, port = DEFAULT_PORT, token = LOCAL_TOKEN } = {}) {
+export function syncTraeCli({ config, control, status, library, port = DEFAULT_PORT, token = LOCAL_TOKEN } = {}) {
   if (!config) throw new Error('trae_cli_config_unavailable');
   if (!control) throw new Error('trae_cli_connection_unavailable');
   if (!status) throw new Error('trae_cli_status_unavailable');
@@ -253,29 +412,44 @@ export function syncTraeCliModels({ config, control, status, port = DEFAULT_PORT
   const models = connected
     ? connection.models.filter(model => model && typeof model.id === 'string' && model.id.trim())
     : [];
+  const managesMcp = typeof library === 'string' && library.length > 0;
   const current = readText(config);
-  const block = connected ? renderManagedModels(models, { port, token }) : '';
-  const next = mergeManagedModels(current, block);
+  const ownedMcp = managesMcp ? userOwnedMcpNames(current) : new Set();
+  const mcpServers = connected && managesMcp
+    ? selectLibraryMcp(readLibrary(library)).filter(entry => !ownedMcp.has(entry.name)) : [];
+  let next = mergeManagedModels(current, connected ? renderManagedModels(models, { port, token }) : '');
+  if (managesMcp) next = mergeManagedMcp(next, connected ? renderManagedMcp(mcpServers) : '');
   const configChanged = next !== current;
   if (configChanged) writeText(config, next);
   const updatedAt = new Date().toISOString();
-  const nextStatus = { state: connected ? 'synced' : 'disconnected', models: models.length, updatedAt };
+  const nextStatus = { state: connected ? 'synced' : 'disconnected', models: models.length,
+    ...(managesMcp ? { mcp: mcpServers.length } : {}), updatedAt };
   const previousStatus = readStatus(status);
   const statusChanged = !previousStatus || previousStatus.state !== nextStatus.state ||
-    previousStatus.models !== nextStatus.models || previousStatus.code !== undefined;
+    previousStatus.models !== nextStatus.models || previousStatus.mcp !== nextStatus.mcp ||
+    previousStatus.code !== undefined;
   if (statusChanged) writeStatus(status, nextStatus);
   if (configChanged || statusChanged) {
-    console.log(`Trae CLI model sync: ${connected ? `synced ${models.length} model(s)` : 'disconnected'}`);
+    const summary = `synced ${models.length} model(s)${managesMcp ? ` and ${mcpServers.length} MCP server(s)` : ''}`;
+    console.log(`Trae CLI sync: ${connected ? summary : 'disconnected'}`);
   }
   return { ...nextStatus, changed: configChanged || statusChanged };
 }
 
 /**
- * 启动 Trae CLI 后台模型同步。
- * 周期性核对连接配置和 traecli.toml 受管区块，失败时记录状态码并等待下次重试。
+ * 将 Magpie 当前连接配置的模型同步到 traecli.toml。
+ * 仅管理模型受管区块，供只需要模型同步的调用方使用。
+ */
+export function syncTraeCliModels({ config, control, status, port = DEFAULT_PORT, token = LOCAL_TOKEN } = {}) {
+  return syncTraeCli({ config, control, status, port, token });
+}
+
+/**
+ * 启动 Trae CLI 后台同步。
+ * 周期性核对连接配置、资源库 MCP 和 traecli.toml 受管区块，失败时记录状态码并等待下次重试。
  */
 export function startTraeCliSync({ paths = syncPaths(), config, port = DEFAULT_PORT, token = LOCAL_TOKEN,
-  interval = 5000, bridgeListening } = {}) {
+  interval = 5000, bridgeListening, library = magpieLibraryPath() } = {}) {
   const location = config ? { config } : detectTraeCli();
   if (!location) return null;
   let busy = null;
@@ -297,14 +471,14 @@ export function startTraeCliSync({ paths = syncPaths(), config, port = DEFAULT_P
       if (connected) return undefined;
     }
     busy = Promise.resolve()
-      .then(() => syncTraeCliModels({ config: location.config, control: paths.control, status: paths.status, port, token }))
+      .then(() => syncTraeCli({ config: location.config, control: paths.control, status: paths.status, library, port, token }))
       .then(() => { lastError = ''; })
       .catch(error => {
         const message = error?.message || '';
         const code = /^[a-z_0-9]+$/.test(message) ? message : 'trae_cli_sync_failed';
         if (code !== lastError) {
           const detail = code === message ? '' : ` (${message || 'unexpected_error'})`;
-          console.error(`Trae CLI model sync: ${code}${detail}`);
+          console.error(`Trae CLI sync: ${code}${detail}`);
           lastError = code;
         }
         try {

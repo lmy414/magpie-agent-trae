@@ -17,6 +17,7 @@ function syncStatus(file) {
     const s = JSON.parse(fs.readFileSync(file, 'utf8'));
     return { state: ['synced', 'disconnected', 'pending'].includes(s.state) ? s.state : 'unknown',
       ...(Number.isInteger(s.models) ? { models: s.models } : {}),
+      ...(Number.isInteger(s.mcp) ? { mcp: s.mcp } : {}),
       ...(typeof s.code === 'string' && /^[a-z_0-9]+$/.test(s.code) ? { code: s.code } : {}),
       ...(TRUST_CHANNELS.includes(s.trust) ? { trust: s.trust } : {}),
       ...(typeof s.updatedAt === 'string' ? { updatedAt: s.updatedAt } : {}),
