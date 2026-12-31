@@ -20,7 +20,7 @@
 
 ## 概览
 
-插件在本机运行一个只监听 `127.0.0.1` 的桥接，把 Trae 的模型请求转给 Magpie 网关。在受支持的 Trae CN 构建上，它还会把 Magpie 的模型目录写入 Trae 账户，让模型直接出现在 Trae 的模型菜单中。自动同步的条目带有“· Magpie”后缀。
+插件在本机运行一个只监听 `127.0.0.1` 的桥接，把 Trae 的模型请求转给 Magpie 网关。在受支持的 Trae CN 构建上，它还会把 Magpie 的模型目录写入 Trae 账户，让模型直接出现在 Trae 的模型菜单中。未启用 Trae CN 原生同步但检测到 Trae CLI 时，插件会把模型同步到 `~/.trae/traecli.toml`。自动同步的条目带有“· Magpie”后缀。
 
 | 能力 | 说明 |
 | --- | --- |
@@ -28,6 +28,7 @@
 | 模型能力 | 同步图片支持、上下文长度、输出长度和思考档位 |
 | 请求转发 | 保留流式输出、图片、工具调用和思考参数 |
 | 目录更新 | 写入 Trae 账户模型目录并回读。Trae 在重新打开模型菜单、切换项目或重启时读取 |
+| Trae CLI 同步 | 未启用 Trae CN 原生同步但检测到 Trae CLI 时，将模型写入 `traecli.toml` 的受管区块，保留用户自有配置 |
 | 移除与断开 | 删除插件新建、且未在 Trae 中被修改的条目，恢复接管前已有条目的配置 |
 | 资源库 | 从 Magpie Library 同步选定的规则、技能和 MCP 服务器。macOS 上仅规则和技能可自动同步 |
 | 更新检查 | 内置只提示、不自动安装的版本检查，并提供 `magpie-trae update` 手动升级 |
@@ -123,6 +124,8 @@ magpie-trae update           # 检查并交给 Magpie 安装最新 Release 标�
 
 在 Magpie 的 Agent 页面打开 Trae 接入开关。如果列表中看不到 Trae，展开底部的“显示其余”。插件在 Windows 和 macOS 上都使用 `dir: '~/.trae-cn'` 发现 Trae，这是 Trae 的跨平台产品数据目录。
 
+未启用 Trae CN 原生同步（未安装 Trae CN，或版本不在支持范围内）且检测到 Trae CLI 时，插件会自动将 Magpie 模型同步到 `~/.trae/traecli.toml`，位置可由 `TRAE_HOME` 覆盖。受管内容位于 `# >>> magpie-trae managed models` 与 `# <<< magpie-trae managed models` 标记之间，插件只更新该区块，保留用户自有配置。断开连接或移除模型时，仅清理该区块。
+
 初次同步完成后，打开 Trae 的模型菜单，选择带“· Magpie”后缀的条目，无需重启 Trae。**已打开的模型菜单会保留原列表**：在 Magpie 增删模型后，等同步完成，再关闭并重新打开模型菜单，或切换项目、重启 Trae。
 
 ### 手动接入
@@ -198,6 +201,7 @@ Trae 运行在 Windows 上，同步写入的地址保持 `http://127.0.0.1:<端�
 | `allowUnverifiedEmptyCatalog` | 选项 | `true` | 允许通用通道的双库构建在空目录中临时写入 |
 | `updateCheck` | 选项 | `true` | 启用只提示的版本检查 |
 | `TRAE_APP` | 环境变量 | — | 指向包含 `product.json` 的应用资源目录，用于非标准安装 |
+| `TRAE_HOME` | 环境变量 | `~/.trae` | Trae CLI 配置目录，模型同步写入其中的 `traecli.toml` |
 | `MAGPIE_TRAE_PORT` | 环境变量 | `3498` | `magpie-trae` CLI 查询 `/health` 时使用的端口 |
 | `MAGPIE_TRAE_STRICT_BUILD_GUARD` | 环境变量 | 未设置 | 设为 `1` 等同 `strictBuildGuard: true` |
 | `MAGPIE_TRAE_REQUIRE_EXISTING_AK` | 环境变量 | 未设置 | 设为 `1` 等同 `allowUnverifiedEmptyCatalog: false` |
@@ -251,7 +255,7 @@ macOS 上还可以用 `TRAE_CN_APP_ROOT` 指向应用资源目录。
 | 连接信息 | `~/.config/magpie-trae/connection.json` | Magpie 网关地址、密钥和所选模型，可能含凭据 |
 | 模型恢复日志 | `~/.config/magpie-trae/managed-models.json` | 当前登录账号的活动同步日志，断开时用于撤回，可能含凭据 |
 | 账号归档日志 | `~/.config/magpie-trae/managed-models.<accountHash>.json` | 按 64 位小写账号哈希隔离保存的旧账号日志，用于日后切回账号时撤回云端孤儿条目，可能含凭据 |
-| 同步状态 | `~/.config/magpie-trae/sync-status.json` | 状态、模型数、错误代码、`trust` 通道 |
+| 同步状态 | `~/.config/magpie-trae/sync-status.json` | 状态、模型数、错误代码、`trust` 通道；Trae CN 原生同步与 Trae CLI 同步共用 |
 | 凭据缓存 | `~/.config/magpie-trae/local-credential.json` | 本机编码后的桥接令牌，绑定当前构建 |
 | 构建核验缓存 | `~/.config/magpie-trae/verified-builds.json` | 库布局、SHA-256 和核验时间 |
 | 更新状态 | `~/.config/magpie-trae/update-status.json` | 当前版本、最新版本、来源和检查时间 |

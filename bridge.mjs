@@ -66,7 +66,7 @@ function fail(res, status, message) {
 }
 
 export function createBridge({ file = connectionPath(), port = DEFAULT_PORT, maxBodyBytes = 32 * 1024 * 1024,
-  upstreamTimeoutMs = 600000, onRequest = () => {}, nativeSync = true } = {}) {
+  upstreamTimeoutMs = 600000, onRequest = () => {}, nativeSync = true, cliSync = false } = {}) {
   let lastRequest = null;
   let count = 0;
   let rejected = 0, lastRejection = null;
@@ -97,7 +97,7 @@ export function createBridge({ file = connectionPath(), port = DEFAULT_PORT, max
       try { c = readConnection(file, server.address()?.port ?? port); } catch (e) { error = e.message; }
       const update = readUpdateStatus(path.join(path.dirname(file), 'update-status.json'));
       json(res, 200, { name: 'magpie-trae', version: VERSION, connected: !!c,
-        sync: nativeSync ? syncStatus(path.join(path.dirname(file), 'sync-status.json')) : { state: 'manual' },
+        sync: nativeSync || cliSync ? syncStatus(path.join(path.dirname(file), 'sync-status.json')) : { state: 'manual' },
         models: c?.models.map(m => ({ id: m.id, name: m.name })) ?? [], requests: count, lastRequest,
         received, lastInbound, rejected, lastRejection, ...(update ? { update } : {}), ...(error ? { error } : {}) });
       return;
