@@ -176,9 +176,38 @@ function fingerprint(entry) {
 function matching(entry, request) {
   return entry.model === request.model_name && entry.provider === request.provider && entry.baseURL === request.base_url;
 }
+const reportedStaleReasoning = new Set();
+/**
+ * Normalize a model detail before comparison.
+ * Trae 3.4.46 keeps a stale reasoning_param when an update disables thinking,
+ * so a target that disables thinking and omits reasoning_param must still match
+ * a remote detail that carries the leftover field.
+ */
+function normalizedDetail(detail) {
+  const clone = JSON.parse(JSON.stringify(detail ?? {}));
+  const params = clone.model_hyper_params;
+  if (params && params.thinking_enable === 0 && Object.hasOwn(params, 'reasoning_param')) {
+    const signature = JSON.stringify(params);
+    if (!reportedStaleReasoning.has(signature)) {
+      reportedStaleReasoning.add(signature);
+      console.log('Trae model sync: ignoring stale reasoning_param while thinking is disabled');
+    }
+    delete params.reasoning_param;
+  }
+  return clone;
+}
+/**
+ * Detect a model snapshot that already belongs to Magpie.
+ * Journals rebuilt from an existing catalog adopt such entries; on release they
+ * are removed instead of being restored to the plugin endpoint.
+ */
+function isMagpieSnapshot(entry, endpoint) {
+  return entry?.provider === 'custom_openai_compatible' && entry.baseURL === endpoint &&
+    typeof entry.name === 'string' && entry.name.endsWith(' · Magpie');
+}
 function desiredMatches(entry, request, status = true) {
   return matching(entry, request) && entry.ak === request.ak && entry.name === request.display_name && entry.status === status &&
-    isDeepStrictEqual(JSON.parse(JSON.stringify(entry.detail)), JSON.parse(JSON.stringify(request.config_detail)));
+    isDeepStrictEqual(normalizedDetail(entry.detail), normalizedDetail(request.config_detail));
 }
 function updateBody(entry, request, status = true) {
   return { action: 'update', id: Number(entry.id), ...(entry.ak !== request.ak ? { ak: request.ak } : {}), provider: request.provider,
@@ -399,7 +428,10 @@ export async function syncModels({ paths = syncPaths(), app, port = 3498,
       const entry = remote.find(e => e.id === managed.id);
       if (!entry) { delete state.entries[model]; save(); continue; }
       if (managed.last && managed.last !== fingerprint(entry)) { warnings.push({ model, code: 'model_edited_in_trae' }); continue; }
-      if (managed.created) { await remove(model, entry); continue; }
+      if (managed.created || isMagpieSnapshot(managed.before, endpoint)) {
+        if (!managed.created) console.log(`Trae model sync: removing adopted Magpie entry ${model}`);
+        await remove(model, entry); continue;
+      }
       const request = originalRequest(managed.before), status = managed.before.status;
       if (!desiredMatches(entry, request, status)) {
         const body = updateBody(entry, request, status);

@@ -104,6 +104,43 @@ test('removing a model deletes its native entry; re-adding creates one fresh ent
   assert.notEqual(f.api.entries[1].id, id); assert.equal(f.api.entries[1].status, true);
 });
 
+test('a pending update that disables thinking ignores the stale reasoning_param Trae keeps', async t => {
+  const f = setup(t); await f.sync();
+  const call = f.api.call.bind(f.api);
+  f.api.call = async (method, body) => {
+    const target = method === 'update_custom_model' ? f.api.entries.find(e => e.id === String(body.id)) : null;
+    const stale = target?.detail?.model_hyper_params?.reasoning_param;
+    try { return await call(method, body); }
+    finally {
+      if (target && body.action === 'update' && body.config_detail?.model_hyper_params?.thinking_enable === 0 &&
+        !body.config_detail.model_hyper_params.reasoning_param) target.detail.model_hyper_params.reasoning_param = stale;
+    }
+  };
+  f.write([{ ...models[0], efforts: [] }, models[1]]);
+  f.api.failAfter = 'update_custom_model';
+  await assert.rejects(f.sync(), /lost_response/);
+  assert.equal(f.state().pending.kind, 'update');
+  const result = await f.sync();
+  assert.equal(result.state, 'synced');
+  assert.equal(f.state().pending, null);
+  assert.equal(f.api.entries[0].detail.model_hyper_params.thinking_enable, 0);
+  assert.ok(f.api.entries[0].detail.model_hyper_params.reasoning_param);
+});
+
+test('a journal rebuilt over Magpie entries deletes them when the catalog drops them', async t => {
+  const f = setup(t); await f.sync();
+  const state = f.state();
+  for (const managed of Object.values(state.entries)) {
+    managed.created = false;
+    managed.before = copy(f.api.entries.find(e => e.id === managed.id));
+  }
+  write(f.paths.state, state);
+  f.write([models[0]]);
+  await f.sync();
+  assert.deepEqual(f.api.entries.map(e => e.model), [models[0].id]);
+  assert.equal(f.state().entries[models[1].id], undefined);
+});
+
 test('metadata and status updates preserve the key by omitting ak, as the native editor does', async t => {
   const f = setup(t); await f.sync(); const ak = f.api.entries[0].ak;
   f.write([{ ...models[0], context: 256000 }]); await f.sync();
