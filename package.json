@@ -6,6 +6,7 @@
   "main": "./index.mjs",
   "files": [
     "trae.agent.js",
+    "trae-cli.mjs",
     "index.mjs",
     "installation.mjs",
     "bridge.mjs",

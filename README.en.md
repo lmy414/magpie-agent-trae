@@ -20,7 +20,7 @@ Use Magpie models and routing groups right from the Trae CN model picker.
 
 ## Overview
 
-The plugin runs a loopback bridge on `127.0.0.1` and forwards Trae model requests to the Magpie gateway. On supported Trae CN builds it also writes the Magpie catalog into the Trae account service, so models appear in Trae's model picker. Synced entries end in `· Magpie`.
+The plugin runs a loopback bridge on `127.0.0.1` and forwards Trae model requests to the Magpie gateway. On supported Trae CN builds it also writes the Magpie catalog into the Trae account service, so models appear in Trae's model picker. When Trae CN native sync is unavailable but Trae CLI is detected, the plugin syncs models and Magpie library MCP servers assigned to Trae to `~/.trae/traecli.toml`. Synced model entries end in `· Magpie`.
 
 | Capability | Behavior |
 | --- | --- |
@@ -28,6 +28,7 @@ The plugin runs a loopback bridge on `127.0.0.1` and forwards Trae model request
 | Model capabilities | Syncs image support, context length, output length, and reasoning effort levels |
 | Request forwarding | Preserves streaming, images, tool calls, and reasoning parameters |
 | Catalog updates | Writes to the Trae account catalog and reads it back. Trae re-reads it when you reopen the picker, switch projects, or restart |
+| Trae CLI sync | When Trae CN native sync is unavailable but Trae CLI is detected, writes models and Magpie library MCP servers assigned to Trae into managed blocks in `traecli.toml` and keeps user-owned configuration |
 | Removal and disconnect | Deletes unedited entries the plugin created and restores the previous configuration of entries it adopted |
 | Library | Syncs selected rules, skills, and MCP servers from Magpie Library. On macOS only rules and skills sync automatically |
 | Update check | A notify-only version check plus the manual `magpie-trae update` command |
@@ -123,6 +124,8 @@ The release page carries the `.tgz` and `SHA256SUMS.txt`: [Releases](https://git
 
 Enable Trae on Magpie's Agents page. If Trae is hidden, expand the remaining agents at the bottom of the list. The plugin uses `dir: '~/.trae-cn'` for discovery on Windows and macOS; that is Trae's cross-platform product data directory.
 
+When Trae CN native sync is unavailable (Trae CN is not installed or its build is unsupported) and Trae CLI is detected, the plugin syncs Magpie models to `~/.trae/traecli.toml`, with the location overridable via `TRAE_HOME`. Managed model content sits between the `# >>> magpie-trae managed models` and `# <<< magpie-trae managed models` markers, and managed MCP content sits between the `# >>> magpie-trae managed mcp` and `# <<< magpie-trae managed mcp` markers; the plugin updates only these blocks and keeps user-owned configuration. MCP entries come from Magpie's library at `~/.config/magpie/library.json`; only entries whose `agents` include `trae-local` or `trae-cli` and that are not paused are synced, supporting stdio and HTTP and skipping SSE, which Trae CLI does not support. Entries sharing a name with a user-owned `[mcp_servers.<name>]` are skipped. On disconnect or entry removal it removes only the managed blocks. When the configuration defines `mcp_servers` or `models` in a form this plugin cannot extend (an inline table, an array of tables, or any `models` definition other than `[[models]]`), it refuses to write and reports `trae_cli_mcp_namespace_closed` or `trae_cli_models_namespace_closed`, leaving the file untouched; library entries sharing a name are written once; a duplicated managed marker is refused as well and reported as `trae_cli_block_malformed`.
+
 After the initial sync, open Trae's model picker and select an entry ending in `· Magpie`. No Trae restart is required. **An already-open picker keeps its current list**: after adding or removing models in Magpie, wait for sync, then close and reopen the picker, or switch projects, or restart Trae.
 
 ### Manual setup
@@ -198,6 +201,7 @@ Plugin options live in Magpie's plugin configuration; environment variables belo
 | `allowUnverifiedEmptyCatalog` | option | `true` | Allow provisional writes to an empty catalog for evergreen dual-library builds |
 | `updateCheck` | option | `true` | Enable the notify-only version check |
 | `TRAE_APP` | env | — | Resources directory containing `product.json` for a non-standard install |
+| `TRAE_HOME` | env | `~/.trae` | Trae CLI configuration directory; model and MCP sync write `traecli.toml` inside it |
 | `MAGPIE_TRAE_PORT` | env | `3498` | Port the `magpie-trae` CLI queries on `/health` |
 | `MAGPIE_TRAE_STRICT_BUILD_GUARD` | env | unset | `1` equals `strictBuildGuard: true` |
 | `MAGPIE_TRAE_REQUIRE_EXISTING_AK` | env | unset | `1` equals `allowUnverifiedEmptyCatalog: false` |
@@ -251,7 +255,7 @@ For error `4028`, expand the details in Trae. `sync.state: synced` only confirms
 | Connection | `~/.config/magpie-trae/connection.json` | Magpie gateway URL, key, and selected models; may contain credentials |
 | Recovery journal | `~/.config/magpie-trae/managed-models.json` | Active journal for the signed-in account, used for rollback on disconnect; may contain credentials |
 | Account archive journals | `~/.config/magpie-trae/managed-models.<accountHash>.json` | Account-hash-isolated journals retained for a later switch back and orphan cleanup; may contain credentials |
-| Sync status | `~/.config/magpie-trae/sync-status.json` | State, model count, error code, `trust` channel |
+| Sync status | `~/.config/magpie-trae/sync-status.json` | State, model count, MCP count, error code, `trust` channel; shared by Trae CN native sync and Trae CLI sync |
 | Credential cache | `~/.config/magpie-trae/local-credential.json` | Encoded local bridge token, bound to the current build |
 | Build cache | `~/.config/magpie-trae/verified-builds.json` | Library layout, SHA-256 hashes, and verification time |
 | Update status | `~/.config/magpie-trae/update-status.json` | Current version, latest version, source, and check time |
@@ -279,7 +283,7 @@ For issue reports, share the plugin and Trae versions, error codes, and status i
 ## Rollback, Uninstall, and Legacy Cleanup
 
 - Manual setup: disable Trae in Magpie, remove unwanted manual entries under **Settings → Models** in Trae, then uninstall the plugin.
-- Native sync: disable Trae in Magpie, wait for the sync status to become `disconnected`, then uninstall. Keep the active journal and all `managed-models.<accountHash>.json` archives until rollback finishes.
+- Native sync: disable Trae in Magpie, wait for the sync status to become `disconnected`, then uninstall. Keep the active journal and all `managed-models.<accountHash>.json` archives until rollback finishes. Trae CLI model and MCP managed blocks are removed automatically on disconnect.
 - If an account switch leaves sync stuck, run `magpie-trae reset-journal`. It archives the active journal and clears the stuck `pending` record in the active journal and in every account archive; journaled entries are kept, and the next sync re-checks against the signed-in account and its catalog. When the entry an interrupted update targeted was deleted in Trae, sync now drops that record and continues on its own, so no manual cleanup is needed.
 - Roll back a version: `magpie plugin add "github:lmy414/magpie-agent-trae#v0.4.1"`, or use the matching `.tgz`.
 
