@@ -228,28 +228,40 @@ export function renderManagedModels(models, options = {}) {
 }
 
 /**
- * 替换或追加受管区块，同时保留用户自有 TOML 内容。
- * 标记不完整时抛出 trae_cli_block_malformed，避免破坏配置文件。
+ * 定位一个受管区块。
+ * 标记缺失、顺序颠倒或出现多次都视为损坏，调用方据此拒绝写入。
  */
-function replaceManagedBlock(content, startMarker, endMarker, block) {
+function blockRange(content, startMarker, endMarker) {
   const start = content.indexOf(startMarker);
   const end = content.indexOf(endMarker);
-  if (start === -1 && end === -1) {
+  if (start === -1 && end === -1) return null;
+  if (start === -1 || end < start) throw new Error('trae_cli_block_malformed');
+  if (content.indexOf(startMarker, start + startMarker.length) !== -1) throw new Error('trae_cli_block_malformed');
+  if (content.indexOf(endMarker, end + endMarker.length) !== -1) throw new Error('trae_cli_block_malformed');
+  let endIndex = end + endMarker.length;
+  if (content[endIndex] === '\r') endIndex++;
+  if (content[endIndex] === '\n') endIndex++;
+  return { start, end: endIndex };
+}
+
+/**
+ * 替换或追加受管区块，同时保留用户自有 TOML 内容。
+ * 标记不完整或重复时抛出 trae_cli_block_malformed，避免破坏配置文件。
+ */
+function replaceManagedBlock(content, startMarker, endMarker, block) {
+  const range = blockRange(content, startMarker, endMarker);
+  if (!range) {
     if (!block) return content;
     if (!content) return block;
     const prefix = content.endsWith('\n') ? content : `${content}\n`;
     return `${prefix}${block}`;
   }
-  if (start === -1 || end < start) throw new Error('trae_cli_block_malformed');
-  let endIndex = end + endMarker.length;
-  if (content[endIndex] === '\r') endIndex++;
-  if (content[endIndex] === '\n') endIndex++;
-  return `${content.slice(0, start)}${block}${content.slice(endIndex)}`;
+  return `${content.slice(0, range.start)}${block}${content.slice(range.end)}`;
 }
 
 /**
  * 替换或追加模型受管区块，同时保留用户自有 TOML 内容。
- * 标记不完整时抛出 trae_cli_block_malformed，避免破坏配置文件。
+ * 标记不完整或重复时抛出 trae_cli_block_malformed，避免破坏配置文件。
  */
 export function mergeManagedModels(content, block) {
   return replaceManagedBlock(content, MANAGED_MODEL_START, MANAGED_MODEL_END, block);
@@ -257,7 +269,7 @@ export function mergeManagedModels(content, block) {
 
 /**
  * 替换或追加 MCP 受管区块，同时保留用户自有 TOML 内容。
- * 标记不完整时抛出 trae_cli_block_malformed，避免破坏配置文件。
+ * 标记不完整或重复时抛出 trae_cli_block_malformed，避免破坏配置文件。
  */
 export function mergeManagedMcp(content, block) {
   return replaceManagedBlock(content, MANAGED_MCP_START, MANAGED_MCP_END, block);
@@ -270,29 +282,107 @@ export function mergeManagedMcp(content, block) {
 function stripManagedBlocks(content) {
   let text = content;
   for (const [startMarker, endMarker] of [[MANAGED_MODEL_START, MANAGED_MODEL_END], [MANAGED_MCP_START, MANAGED_MCP_END]]) {
-    const start = text.indexOf(startMarker);
-    const end = text.indexOf(endMarker);
-    if (start === -1 || end < start) continue;
-    let endIndex = end + endMarker.length;
-    if (text[endIndex] === '\r') endIndex++;
-    if (text[endIndex] === '\n') endIndex++;
-    text = `${text.slice(0, start)}${text.slice(endIndex)}`;
+    for (;;) {
+      const range = blockRange(text, startMarker, endMarker);
+      if (!range) break;
+      text = `${text.slice(0, range.start)}${text.slice(range.end)}`;
+    }
   }
   return text;
 }
 
+const KEY_SEGMENT = '(?:[A-Za-z0-9_-]+|"(?:[^"\\\\]|\\\\.)*"|\'[^\']*\')';
+const HEADER_PATTERN = new RegExp(`^\\[(\\[)?\\s*(${KEY_SEGMENT}(?:\\s*\\.\\s*${KEY_SEGMENT})*)\\s*\\]\\]?\\s*(?:#.*)?$`);
+const ASSIGNMENT_PATTERN = new RegExp(`^(${KEY_SEGMENT}(?:\\s*\\.\\s*${KEY_SEGMENT})*)\\s*=(?!=)`);
+const SEGMENT_PATTERN = new RegExp(`^${KEY_SEGMENT}`);
+
 /**
- * 提取用户自有配置中已定义的 MCP 服务器名称。
- * 用于跳过同名条目，避免受管区块与用户配置重复定义 TOML 表。
+ * 还原一个 TOML 键段的实际取值。
  */
-function userOwnedMcpNames(content) {
-  const names = new Set();
-  const pattern = /^\s*\[\s*mcp_servers\s*\.\s*(?:"((?:[^"\\]|\\.)*)"|([A-Za-z0-9_-]+))(?:\s*\.\s*[^\]]+)?\s*\]/gm;
-  for (const match of stripManagedBlocks(content).matchAll(pattern)) {
-    const name = match[1] !== undefined ? match[1].replace(/\\(.)/g, '$1') : match[2];
-    if (name) names.add(name);
+function unquoteKey(segment) {
+  if (segment.startsWith('"')) return segment.slice(1, -1).replace(/\\(.)/g, '$1');
+  if (segment.startsWith("'")) return segment.slice(1, -1);
+  return segment;
+}
+
+/**
+ * 把点分键拆成键段数组，无法解析时返回 null。
+ */
+function parseKeyPath(text) {
+  const source = text.trim();
+  const segments = [];
+  let index = 0;
+  while (index < source.length) {
+    const segment = SEGMENT_PATTERN.exec(source.slice(index));
+    if (!segment) return null;
+    segments.push(unquoteKey(segment[0]));
+    index += segment[0].length;
+    const dot = /^\s*\.\s*/.exec(source.slice(index));
+    if (!dot) break;
+    index += dot[0].length;
+    if (index >= source.length) return null;
   }
-  return names;
+  return segments.length ? segments : null;
+}
+
+/**
+ * 扫描用户自有配置，得出用户已定义的 MCP 名称，以及本插件无法安全扩展的命名空间。
+ * 内联表与数组表是封闭命名空间；[[models]] 之外的任何 models 定义都会与本插件写入的
+ * 数组表冲突。追加的表头一旦与之冲突，整份配置就无法解析，因此调用方必须拒绝写入。
+ */
+function scanUserNamespaces(content) {
+  const owned = new Set();
+  const closed = { mcp: false, models: false };
+  let table = [];
+  let tableIsArray = false;
+  for (const raw of stripManagedBlocks(content).split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#')) continue;
+    const header = HEADER_PATTERN.exec(line);
+    if (header) {
+      const path = parseKeyPath(header[2]);
+      if (!path) continue;
+      table = path;
+      tableIsArray = header[1] === '[';
+      if (path[0] === 'mcp_servers') {
+        if (tableIsArray && path.length === 1) closed.mcp = true;
+        else if (path.length > 1) owned.add(path[1]);
+      } else if (path[0] === 'models' && !(tableIsArray && path.length === 1)) closed.models = true;
+      continue;
+    }
+    const assignment = ASSIGNMENT_PATTERN.exec(line);
+    if (!assignment) continue;
+    const path = parseKeyPath(assignment[1]);
+    if (!path) continue;
+    if (table.length === 0) {
+      if (path[0] === 'mcp_servers') {
+        if (path.length === 1) closed.mcp = true;
+        else owned.add(path[1]);
+      } else if (path[0] === 'models') closed.models = true;
+    } else if (table[0] === 'mcp_servers') {
+      // [[mcp_servers]] 内的键属于数组元素；[mcp_servers] 内的键是用户已定义的服务器名。
+      if (!tableIsArray && table.length === 1) owned.add(path[0]);
+    } else if (table[0] === 'models' && !(tableIsArray && table.length === 1)) closed.models = true;
+  }
+  return { owned, closed };
+}
+
+/**
+ * 按名称去重，同名条目只保留第一条并给出提示。
+ * 重复的表头会让整份配置无法解析，因此绝不写出第二个同名表。
+ */
+function dedupeByName(entries) {
+  const seen = new Set();
+  const kept = [];
+  for (const entry of entries) {
+    if (seen.has(entry.name)) {
+      console.warn(`Trae CLI sync: ignoring the duplicate library MCP server ${entry.name}`);
+      continue;
+    }
+    seen.add(entry.name);
+    kept.push(entry);
+  }
+  return kept;
 }
 
 /**
@@ -414,11 +504,22 @@ export function syncTraeCli({ config, control, status, library, port = DEFAULT_P
     : [];
   const managesMcp = typeof library === 'string' && library.length > 0;
   const current = readText(config);
-  const ownedMcp = managesMcp ? userOwnedMcpNames(current) : new Set();
+  const scan = scanUserNamespaces(current);
   const mcpServers = connected && managesMcp
-    ? selectLibraryMcp(readLibrary(library)).filter(entry => !ownedMcp.has(entry.name)) : [];
-  let next = mergeManagedModels(current, connected ? renderManagedModels(models, { port, token }) : '');
-  if (managesMcp) next = mergeManagedMcp(next, connected ? renderManagedMcp(mcpServers) : '');
+    ? dedupeByName(selectLibraryMcp(readLibrary(library))).filter(entry => !scan.owned.has(entry.name)) : [];
+  const modelBlock = connected ? renderManagedModels(models, { port, token }) : '';
+  const mcpBlock = managesMcp && connected ? renderManagedMcp(mcpServers) : '';
+  // 先判定再写入：一旦表头与用户已有的定义冲突，整份配置就无法解析。
+  if (modelBlock && scan.closed.models) {
+    console.error('Trae CLI sync: the configuration defines models in a form this plugin cannot extend; nothing was written');
+    throw new Error('trae_cli_models_namespace_closed');
+  }
+  if (mcpBlock && scan.closed.mcp) {
+    console.error('Trae CLI sync: the configuration defines mcp_servers in a form this plugin cannot extend; nothing was written');
+    throw new Error('trae_cli_mcp_namespace_closed');
+  }
+  let next = mergeManagedModels(current, modelBlock);
+  if (managesMcp) next = mergeManagedMcp(next, mcpBlock);
   const configChanged = next !== current;
   if (configChanged) writeText(config, next);
   const updatedAt = new Date().toISOString();

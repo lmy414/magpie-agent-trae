@@ -299,3 +299,118 @@ test('syncTraeCli reports an invalid library as a failure without writing', t =>
     /trae_cli_library_invalid/);
   assert.equal(fs.existsSync(f.config), false);
 });
+
+test('an inline mcp_servers table refuses the write and leaves the file alone', t => {
+  const f = setup(t);
+  fs.mkdirSync(path.dirname(f.config), { recursive: true });
+  const user = 'mcp_servers = { fs = { command = "user-owned" } }\n';
+  fs.writeFileSync(f.config, user);
+  const library = path.join(f.root, 'library.json');
+  fs.writeFileSync(library, JSON.stringify({ mcp: [
+    { name: 'fs', transport: 'stdio', command: 'magpie-fs', agents: ['trae-local'] },
+    { name: 'remote', transport: 'http', url: 'https://example.com/mcp', agents: ['trae-local'] },
+  ] }));
+  assert.throws(() => syncTraeCli({ config: f.config, control: f.paths.control, status: f.paths.status, library }),
+    /trae_cli_mcp_namespace_closed/);
+  assert.equal(fs.readFileSync(f.config, 'utf8'), user);
+  assert.equal(fs.existsSync(f.paths.status), false);
+});
+
+test('an inline mcp_servers table does not stop a sync that writes no MCP entry', t => {
+  const f = setup(t);
+  fs.mkdirSync(path.dirname(f.config), { recursive: true });
+  const user = 'mcp_servers = { fs = { command = "user-owned" } }\n';
+  fs.writeFileSync(f.config, user);
+  const library = path.join(f.root, 'library.json');
+  fs.writeFileSync(library, JSON.stringify({ mcp: [{ name: 'other', transport: 'stdio', command: 'x', agents: ['claude'] }] }));
+  const result = syncTraeCli({ config: f.config, control: f.paths.control, status: f.paths.status, library });
+  assert.equal(result.state, 'synced');
+  assert.equal(result.mcp, 0);
+  const content = fs.readFileSync(f.config, 'utf8');
+  assert.ok(content.startsWith(user));
+  assert.ok(content.includes(MANAGED_MODEL_START));
+  assert.ok(!content.includes('mcp_servers.'));
+});
+
+test('a server the user defined with a dotted key keeps its name', t => {
+  const f = setup(t);
+  fs.mkdirSync(path.dirname(f.config), { recursive: true });
+  const user = 'mcp_servers.fs.command = "user-owned"\n';
+  fs.writeFileSync(f.config, user);
+  const library = path.join(f.root, 'library.json');
+  fs.writeFileSync(library, JSON.stringify({ mcp: [
+    { name: 'fs', transport: 'stdio', command: 'magpie-fs', agents: ['trae-local'] },
+    { name: 'remote', transport: 'http', url: 'https://example.com/mcp', agents: ['trae-local'] },
+  ] }));
+  const result = syncTraeCli({ config: f.config, control: f.paths.control, status: f.paths.status, library });
+  assert.equal(result.mcp, 1);
+  const content = fs.readFileSync(f.config, 'utf8');
+  assert.ok(content.startsWith(user));
+  assert.ok(!content.includes('magpie-fs'));
+  assert.equal((content.match(/\[mcp_servers\.fs\]/g) || []).length, 0);
+  assert.match(content, /\[mcp_servers\.remote\]/);
+  const second = syncTraeCli({ config: f.config, control: f.paths.control, status: f.paths.status, library });
+  assert.equal(second.changed, false);
+  assert.equal(fs.readFileSync(f.config, 'utf8'), content);
+});
+
+test('two library entries with one name are written once', t => {
+  const f = setup(t);
+  const library = path.join(f.root, 'library.json');
+  fs.writeFileSync(library, JSON.stringify({ mcp: [
+    { name: 'dup', transport: 'stdio', command: 'first', agents: ['trae-local'] },
+    { name: 'dup', transport: 'http', url: 'https://second', agents: ['trae-local'] },
+  ] }));
+  const result = syncTraeCli({ config: f.config, control: f.paths.control, status: f.paths.status, library });
+  assert.equal(result.mcp, 1);
+  const content = fs.readFileSync(f.config, 'utf8');
+  assert.equal((content.match(/\[mcp_servers\.dup\]/g) || []).length, 1);
+  assert.match(content, /command = "first"/);
+  assert.ok(!content.includes('https://second'));
+  const second = syncTraeCli({ config: f.config, control: f.paths.control, status: f.paths.status, library });
+  assert.equal(second.changed, false);
+});
+
+test('a duplicated managed block is refused before anything is written', t => {
+  const f = setup(t);
+  fs.mkdirSync(path.dirname(f.config), { recursive: true });
+  const block = renderManagedModels([models[0]]);
+  const doubled = `${block}\n${block}`;
+  fs.writeFileSync(f.config, doubled);
+  assert.throws(() => syncTraeCliModels({ config: f.config, control: f.paths.control, status: f.paths.status }),
+    /trae_cli_block_malformed/);
+  assert.equal(fs.readFileSync(f.config, 'utf8'), doubled);
+});
+
+test('a models definition this plugin cannot extend refuses the write', t => {
+  const f = setup(t);
+  fs.mkdirSync(path.dirname(f.config), { recursive: true });
+  for (const user of ['[models]\nx = 1\n', 'models = { a = 1 }\n', '[models.open_ai]\nbase_url = "u"\n']) {
+    fs.writeFileSync(f.config, user);
+    assert.throws(() => syncTraeCliModels({ config: f.config, control: f.paths.control, status: f.paths.status }),
+      /trae_cli_models_namespace_closed/, user);
+    assert.equal(fs.readFileSync(f.config, 'utf8'), user);
+  }
+  // An array of tables is the one shape this plugin can extend.
+  const compatible = '[[models]]\nname = "user-owned"\n';
+  fs.writeFileSync(f.config, compatible);
+  const result = syncTraeCliModels({ config: f.config, control: f.paths.control, status: f.paths.status });
+  assert.equal(result.state, 'synced');
+  assert.ok(fs.readFileSync(f.config, 'utf8').startsWith(compatible));
+});
+
+test('disconnect still clears the managed blocks of a closed namespace', t => {
+  const f = setup(t);
+  fs.mkdirSync(path.dirname(f.config), { recursive: true });
+  const user = 'mcp_servers = { fs = { command = "user-owned" } }\n';
+  const library = path.join(f.root, 'library.json');
+  fs.writeFileSync(library, JSON.stringify({ mcp: [{ name: 'remote', transport: 'http', url: 'https://x', agents: ['trae-local'] }] }));
+  // A managed block written before the user closed the namespace by hand.
+  fs.writeFileSync(f.config, `${user}${MANAGED_MODEL_START}\n[[models]]\nname = "old"\n${MANAGED_MODEL_END}\n`
+    + `${MANAGED_MCP_START}\n[mcp_servers.remote]\nurl = "https://x"\n${MANAGED_MCP_END}\n`);
+  f.writeConnection({ version: 2, gatewayKey: '', models });
+  const result = syncTraeCli({ config: f.config, control: f.paths.control, status: f.paths.status, library });
+  assert.equal(result.state, 'disconnected');
+  assert.equal(result.mcp, 0);
+  assert.equal(fs.readFileSync(f.config, 'utf8'), user);
+});

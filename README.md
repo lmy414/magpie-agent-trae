@@ -124,7 +124,7 @@ magpie-trae update           # 检查并交给 Magpie 安装最新 Release 标�
 
 在 Magpie 的 Agent 页面打开 Trae 接入开关。如果列表中看不到 Trae，展开底部的“显示其余”。插件在 Windows 和 macOS 上都使用 `dir: '~/.trae-cn'` 发现 Trae，这是 Trae 的跨平台产品数据目录。
 
-未启用 Trae CN 原生同步（未安装 Trae CN，或版本不在支持范围内）且检测到 Trae CLI 时，插件会自动将 Magpie 模型同步到 `~/.trae/traecli.toml`，位置可由 `TRAE_HOME` 覆盖。模型受管内容位于 `# >>> magpie-trae managed models` 与 `# <<< magpie-trae managed models` 标记之间，MCP 受管内容位于 `# >>> magpie-trae managed mcp` 与 `# <<< magpie-trae managed mcp` 标记之间；插件只更新这两个区块，保留用户自有配置。MCP 条目取自 Magpie 资源库 `~/.config/magpie/library.json`，仅同步 `agents` 包含 `trae-local` 或 `trae-cli` 且未暂停的条目，支持 stdio 与 HTTP，跳过 Trae CLI 不支持的 SSE；与用户自有 `[mcp_servers.<name>]` 同名的条目会被跳过。断开连接或移除条目时，仅清理对应受管区块。
+未启用 Trae CN 原生同步（未安装 Trae CN，或版本不在支持范围内）且检测到 Trae CLI 时，插件会自动将 Magpie 模型同步到 `~/.trae/traecli.toml`，位置可由 `TRAE_HOME` 覆盖。模型受管内容位于 `# >>> magpie-trae managed models` 与 `# <<< magpie-trae managed models` 标记之间，MCP 受管内容位于 `# >>> magpie-trae managed mcp` 与 `# <<< magpie-trae managed mcp` 标记之间；插件只更新这两个区块，保留用户自有配置。MCP 条目取自 Magpie 资源库 `~/.config/magpie/library.json`，仅同步 `agents` 包含 `trae-local` 或 `trae-cli` 且未暂停的条目，支持 stdio 与 HTTP，跳过 Trae CLI 不支持的 SSE；与用户自有 `[mcp_servers.<name>]` 同名的条目会被跳过。断开连接或移除条目时，仅清理对应受管区块。如果用户配置把 `mcp_servers` 或 `models` 定义成插件无法扩展的形式（内联表、数组表，或 `[[models]]` 之外的任何 `models` 定义），插件拒绝写入并报告 `trae_cli_mcp_namespace_closed` 或 `trae_cli_models_namespace_closed`，配置文件保持原样；资源库中重名的 MCP 条目只写入第一条；受管标记重复出现时同样拒绝写入并报告 `trae_cli_block_malformed`。
 
 初次同步完成后，打开 Trae 的模型菜单，选择带“· Magpie”后缀的条目，无需重启 Trae。**已打开的模型菜单会保留原列表**：在 Magpie 增删模型后，等同步完成，再关闭并重新打开模型菜单，或切换项目、重启 Trae。
 
