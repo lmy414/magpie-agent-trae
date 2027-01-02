@@ -177,37 +177,71 @@ function matching(entry, request) {
   return entry.model === request.model_name && entry.provider === request.provider && entry.baseURL === request.base_url;
 }
 const reportedStaleReasoning = new Set();
+function cloneDetail(detail) {
+  return JSON.parse(JSON.stringify(detail));
+}
 /**
- * Normalize a model detail before comparison.
- * Trae 3.4.46 keeps a stale reasoning_param when an update disables thinking,
- * so a target that disables thinking and omits reasoning_param must still match
- * a remote detail that carries the leftover field.
+ * Trae 3.4.46 keeps the reasoning_param an earlier update wrote when a later
+ * update turns thinking off. Only that known leftover may be ignored: the value
+ * must be the one this plugin recorded for the entry, so a hand edit of the
+ * field is never mistaken for the leftover and swallowed.
  */
-function normalizedDetail(detail) {
-  const clone = JSON.parse(JSON.stringify(detail ?? {}));
-  const params = clone.model_hyper_params;
-  if (params && params.thinking_enable === 0 && Object.hasOwn(params, 'reasoning_param')) {
-    const signature = JSON.stringify(params);
-    if (!reportedStaleReasoning.has(signature)) {
-      reportedStaleReasoning.add(signature);
-      console.log('Trae model sync: ignoring stale reasoning_param while thinking is disabled');
-    }
-    delete params.reasoning_param;
+function keepsKnownStaleReasoning(entry, request, previous) {
+  const params = entry?.detail?.model_hyper_params;
+  const target = request?.config_detail?.model_hyper_params;
+  const known = previous?.model_hyper_params?.reasoning_param;
+  if (!params || !target || known === undefined) return false;
+  if (params.thinking_enable !== 0 || target.thinking_enable !== 0) return false;
+  if (!Object.hasOwn(params, 'reasoning_param') || Object.hasOwn(target, 'reasoning_param')) return false;
+  if (!isDeepStrictEqual(params.reasoning_param, known)) return false;
+  const signature = JSON.stringify(params);
+  if (!reportedStaleReasoning.has(signature)) {
+    reportedStaleReasoning.add(signature);
+    console.log('Trae model sync: ignoring the stale reasoning_param this plugin wrote before thinking was disabled');
   }
+  return true;
+}
+function withoutReasoning(detail) {
+  const clone = cloneDetail(detail);
+  const params = clone?.model_hyper_params;
+  if (params && Object.hasOwn(params, 'reasoning_param')) delete params.reasoning_param;
   return clone;
 }
 /**
- * Detect a model snapshot that already belongs to Magpie.
- * Journals rebuilt from an existing catalog adopt such entries; on release they
- * are removed instead of being restored to the plugin endpoint.
+ * The detail this plugin last recorded for a journaled entry. A journal that
+ * predates the fingerprint format carries no usable detail.
  */
-function isMagpieSnapshot(entry, endpoint) {
-  return entry?.provider === 'custom_openai_compatible' && entry.baseURL === endpoint &&
-    typeof entry.name === 'string' && entry.name.endsWith(' · Magpie');
+function recordedDetail(managed) {
+  if (typeof managed?.last === 'string') {
+    try {
+      const outer = JSON.parse(managed.last);
+      const inner = typeof outer?.configuration === 'string' ? JSON.parse(outer.configuration) : outer;
+      if (inner?.detail) return inner.detail;
+    } catch { /* A journal that predates the fingerprint format has no detail. */ }
+  }
+  return managed?.before?.detail ?? null;
 }
-function desiredMatches(entry, request, status = true) {
-  return matching(entry, request) && entry.ak === request.ak && entry.name === request.display_name && entry.status === status &&
-    isDeepStrictEqual(normalizedDetail(entry.detail), normalizedDetail(request.config_detail));
+/**
+ * Evidence that this plugin wrote an entry: its ak is the local bridge
+ * credential this plugin uses. Provider, base URL and the display-name suffix
+ * are not evidence, because a user can create an entry that looks the same.
+ */
+function pluginOwned(ak, ownAK, profile) {
+  if (typeof ak !== 'string' || !ak) return false;
+  if (typeof ownAK === 'string' && ak === ownAK) return true;
+  if (!profile) return false;
+  try { return decodeCredential(ak, profile) === LOCAL_TOKEN; } catch { return false; }
+}
+/**
+ * Compare a catalog entry with the requested configuration. `previous` is the
+ * detail this plugin recorded for the entry; it is the only evidence that a
+ * leftover reasoning_param is ours.
+ */
+function desiredMatches(entry, request, status = true, previous = null) {
+  if (!matching(entry, request) || entry.ak !== request.ak || entry.name !== request.display_name || entry.status !== status) return false;
+  if (isDeepStrictEqual(cloneDetail(entry.detail), cloneDetail(request.config_detail))) return true;
+  if (!keepsKnownStaleReasoning(entry, request, previous)) return false;
+  return isDeepStrictEqual(withoutReasoning(entry.detail), withoutReasoning(request.config_detail));
 }
 function updateBody(entry, request, status = true) {
   return { action: 'update', id: Number(entry.id), ...(entry.ak !== request.ak ? { ak: request.ak } : {}), provider: request.provider,
@@ -300,6 +334,9 @@ export async function syncModels({ paths = syncPaths(), app, port = 3498,
     const ak = connected
       ? customCredential ? await credentialFactory(paths.credential) : localCredential(paths.credential, { profile: currentProfile() })
       : undefined;
+    // Only a profile this build can read proves that an adopted entry carries
+    // the credential this plugin writes.
+    const credentialProfile = () => { if (customCredential) return null; try { return currentProfile(); } catch { return null; } };
     const desired = connected ? control.models.map(m => modelRequest(m, endpoint, ak)) : [];
     const active = new Set(desired.map(r => r.model_name));
     const warnings = [];
@@ -351,13 +388,16 @@ export async function syncModels({ paths = syncPaths(), app, port = 3498,
         const expected = pending.body;
         const expectedAK = expected.ak ?? pending.before.ak;
         const target = { ...expected, ak: expectedAK };
-        const applied = desiredMatches(entry, target, expected.status);
+        // The interrupted update is the only proof that a leftover reasoning_param
+        // is the one this plugin wrote; a hand edit never matches it.
+        const previous = pending.before?.detail ?? null;
+        const applied = desiredMatches(entry, target, expected.status, previous);
         if (!applied && fingerprint(entry) !== fingerprint(pending.before)) throw new Error('trae_pending_model_edited');
         // SK is not returned by the catalog. Replay a lost format-repair response
         // even when the visible metadata already matches; the write is idempotent.
-        if (!applied || pending.credentialFormat === CREDENTIAL_FORMAT) { await api.call('update_custom_model', expected); await refresh(list => list.some(e => e.id === entry.id && desiredMatches(e, target, expected.status))); }
+        if (!applied || pending.credentialFormat === CREDENTIAL_FORMAT) { await api.call('update_custom_model', expected); await refresh(list => list.some(e => e.id === entry.id && desiredMatches(e, target, expected.status, previous))); }
         const current = remote.find(e => e.id === entry.id);
-        if (!current || !desiredMatches(current, target, expected.status)) throw new Error('trae_model_update_unverified');
+        if (!current || !desiredMatches(current, target, expected.status, previous)) throw new Error('trae_model_update_unverified');
         if (state.entries[pending.model]) {
           state.entries[pending.model].last = fingerprint(current);
           if (pending.credentialFormat) state.entries[pending.model].credentialFormat = pending.credentialFormat;
@@ -387,7 +427,8 @@ export async function syncModels({ paths = syncPaths(), app, port = 3498,
         if (entry) {
           // This includes the local entries made during development; all are
           // journaled before adopting so disconnect puts them back exactly.
-          managed = { id: entry.id, created: false, before: entry, last: fingerprint(entry) };
+          managed = { id: entry.id, created: false, before: entry, last: fingerprint(entry),
+            ...(pluginOwned(entry.ak, ak, credentialProfile()) ? { owned: true } : {}) };
           state.entries[request.model_name] = managed; save();
         } else {
           state.pending = { kind: 'add', model: request.model_name, request, credentialFormat: CREDENTIAL_FORMAT }; save();
@@ -411,25 +452,29 @@ export async function syncModels({ paths = syncPaths(), app, port = 3498,
       }
       if (!entry) { warnings.push({ model: request.model_name, code: 'managed_model_removed_in_trae' }); continue; }
       if (managed.last && managed.last !== fingerprint(entry)) { warnings.push({ model: request.model_name, code: 'model_edited_in_trae' }); continue; }
-      if (!desiredMatches(entry, request) || managed.credentialFormat !== CREDENTIAL_FORMAT) {
+      if (!desiredMatches(entry, request, true, recordedDetail(managed)) || managed.credentialFormat !== CREDENTIAL_FORMAT) {
         const body = updateBody(entry, request);
+        // The entry as it stands is the evidence for whatever Trae keeps of it.
+        const previous = entry.detail;
         state.pending = { kind: 'update', model: request.model_name, before: entry, body, credentialFormat: CREDENTIAL_FORMAT }; save();
-        await api.call('update_custom_model', body); await refresh(list => list.some(e => e.id === managed.id && desiredMatches(e, request)));
+        await api.call('update_custom_model', body); await refresh(list => list.some(e => e.id === managed.id && desiredMatches(e, request, true, previous)));
         entry = remote.find(e => e.id === managed.id);
-        if (!entry || !desiredMatches(entry, request)) throw new Error('trae_model_update_unverified');
+        if (!entry || !desiredMatches(entry, request, true, previous)) throw new Error('trae_model_update_unverified');
         managed.last = fingerprint(entry); managed.credentialFormat = CREDENTIAL_FORMAT; state.pending = null; save();
       }
     }
 
     // Release only journaled entries: delete our additions, restore adoptions.
-    // The same rule applies to catalog removal and full disconnection.
+    // The same rule applies to catalog removal and full disconnection. Deleting
+    // an adopted entry needs recorded proof that this plugin wrote it; a matching
+    // provider, address and display name are not proof.
     for (const [model, managed] of Object.entries(state.entries)) {
       if (active.has(model)) continue;
       const entry = remote.find(e => e.id === managed.id);
       if (!entry) { delete state.entries[model]; save(); continue; }
       if (managed.last && managed.last !== fingerprint(entry)) { warnings.push({ model, code: 'model_edited_in_trae' }); continue; }
-      if (managed.created || isMagpieSnapshot(managed.before, endpoint)) {
-        if (!managed.created) console.log(`Trae model sync: removing adopted Magpie entry ${model}`);
+      if (managed.created || managed.owned === true) {
+        if (!managed.created) console.log(`Trae model sync: removing the entry ${model} this plugin created`);
         await remove(model, entry); continue;
       }
       const request = originalRequest(managed.before), status = managed.before.status;

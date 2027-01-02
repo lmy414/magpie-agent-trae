@@ -127,7 +127,74 @@ test('a pending update that disables thinking ignores the stale reasoning_param 
   assert.ok(f.api.entries[0].detail.model_hyper_params.reasoning_param);
 });
 
-test('a journal rebuilt over Magpie entries deletes them when the catalog drops them', async t => {
+test('a pending replay does not swallow a hand edit of the leftover reasoning_param', async t => {
+  const f = setup(t); await f.sync();
+  const call = f.api.call.bind(f.api);
+  f.api.call = async (method, body) => {
+    const target = method === 'update_custom_model' ? f.api.entries.find(e => e.id === String(body.id)) : null;
+    const stale = target?.detail?.model_hyper_params?.reasoning_param;
+    try { return await call(method, body); }
+    finally {
+      if (target && body.action === 'update' && body.config_detail?.model_hyper_params?.thinking_enable === 0 &&
+        !body.config_detail.model_hyper_params.reasoning_param) target.detail.model_hyper_params.reasoning_param = stale;
+    }
+  };
+  f.write([{ ...models[0], efforts: [] }, models[1]]);
+  f.api.failAfter = 'update_custom_model';
+  await assert.rejects(f.sync(), /lost_response/);
+  assert.equal(f.state().pending.kind, 'update');
+  // The user edits the leftover field in Trae while the update is still pending.
+  f.api.entries[0].detail.model_hyper_params.reasoning_param = { parameter: 'reasoning_effort', values: ['default', 'user-choice'] };
+  await assert.rejects(f.sync(), /trae_pending_model_edited/);
+  assert.equal(f.state().pending.kind, 'update');
+  assert.equal(f.api.entries[0].detail.model_hyper_params.reasoning_param.values[1], 'user-choice');
+});
+
+test('an entry that keeps the leftover is not written again on the next sync', async t => {
+  const f = setup(t); await f.sync();
+  const call = f.api.call.bind(f.api);
+  f.api.call = async (method, body) => {
+    const target = method === 'update_custom_model' ? f.api.entries.find(e => e.id === String(body.id)) : null;
+    const stale = target?.detail?.model_hyper_params?.reasoning_param;
+    try { return await call(method, body); }
+    finally {
+      if (target && body.action === 'update' && body.config_detail?.model_hyper_params?.thinking_enable === 0 &&
+        !body.config_detail.model_hyper_params.reasoning_param) target.detail.model_hyper_params.reasoning_param = stale;
+    }
+  };
+  f.write([{ ...models[0], efforts: [] }, models[1]]);
+  const first = await f.sync();
+  assert.equal(first.state, 'synced');
+  const writes = f.api.writes.length;
+  const second = await f.sync();
+  assert.equal(second.state, 'synced');
+  assert.equal(second.warnings.length, 0);
+  assert.equal(f.api.writes.length, writes);
+});
+
+test('an adopted entry this plugin created is deleted when the catalog drops it', async t => {
+  // The credential is this plugin's own, which is the only evidence that allows
+  // a delete. The display name deliberately is not the one this plugin writes.
+  const f = setup(t);
+  f.api.entries.push({ id: '900', model: models[0].id, provider: 'custom_openai_compatible', ak: fixtureAK,
+    name: 'Renamed by the user', baseURL: 'http://127.0.0.1:3498/v1/chat/completions', status: true,
+    config: { auth_type: 0 },
+    detail: { multimodal: true, model_hyper_params: { thinking_enable: 1, prompt_max_tokens: 128000, max_tokens: 16000,
+      reasoning_param: { parameter: 'reasoning_effort', values: ['default', 'low', 'high'] } }, max_turn: 500 } });
+  await f.sync();
+  const managed = f.state().entries[models[0].id];
+  assert.equal(managed.created, false);
+  assert.equal(managed.owned, true);
+  f.write([models[1]]);
+  const result = await f.sync();
+  assert.equal(result.state, 'synced');
+  assert.deepEqual(f.api.entries.map(e => e.model), [models[1].id]);
+  assert.equal(f.state().entries[models[0].id], undefined);
+});
+
+test('a journal rebuilt over lookalike entries restores them instead of deleting them', async t => {
+  // Provider, base URL and display name match this plugin's own entries, but the
+  // journal holds no proof that this plugin wrote them.
   const f = setup(t); await f.sync();
   const state = f.state();
   for (const managed of Object.values(state.entries)) {
@@ -136,9 +203,28 @@ test('a journal rebuilt over Magpie entries deletes them when the catalog drops 
   }
   write(f.paths.state, state);
   f.write([models[0]]);
-  await f.sync();
-  assert.deepEqual(f.api.entries.map(e => e.model), [models[0].id]);
+  const result = await f.sync();
+  assert.equal(result.state, 'synced');
+  assert.equal(result.warnings.length, 0);
+  assert.deepEqual(f.api.entries.map(e => e.model), [models[0].id, models[1].id]);
   assert.equal(f.state().entries[models[1].id], undefined);
+});
+
+test('a disconnected plugin restores a lookalike entry and keeps a hand edit', async t => {
+  const f = setup(t); await f.sync();
+  const state = f.state();
+  for (const managed of Object.values(state.entries)) {
+    managed.created = false;
+    managed.before = copy(f.api.entries.find(e => e.id === managed.id));
+  }
+  write(f.paths.state, state);
+  f.api.entries[1].name = 'Edited in Trae';
+  fs.rmSync(f.paths.control);
+  const result = await f.sync();
+  assert.equal(result.state, 'disconnected');
+  assert.deepEqual(result.warnings, [{ model: models[1].id, code: 'model_edited_in_trae' }]);
+  assert.deepEqual(f.api.entries.map(e => e.model), [models[0].id, models[1].id]);
+  assert.equal(f.api.entries[1].name, 'Edited in Trae');
 });
 
 test('metadata and status updates preserve the key by omitting ak, as the native editor does', async t => {
